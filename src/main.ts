@@ -10,7 +10,9 @@ import {
 import { DEFAULT_MODEL_CONFIG, MinecraftModel, type ModelConfig } from './model/MinecraftModel';
 import {
   DEFAULT_TRACKING_CONFIG,
+  NEUTRAL_POSE,
   TrackingPipeline,
+  type ProcessedFacePose,
   type RawFaceSample,
   type TrackingConfig,
 } from './tracking/math';
@@ -19,6 +21,8 @@ import { PreviewOverlay } from './tracking/previewOverlay';
 import { FaceTracker } from './tracking/faceTracker';
 import { listAudioDevices, MicManager } from './audio/mic';
 import { DEFAULT_MOUTH_CONFIG, MouthTracker, type MouthConfig } from './tracking/mouth';
+import { ArmPoseSolver, DEFAULT_ARM_CONFIG, type ArmPoseConfig } from './tracking/poseMath';
+import { PoseTracker, type PoseDetectionOutput } from './tracking/poseTracker';
 import {
   cloneFaceSet,
   composeFace8x8,
@@ -68,6 +72,7 @@ let currentSkin: ParsedSkin = createPlaceholderSkin();
 let modelConfig: ModelConfig = { ...DEFAULT_MODEL_CONFIG };
 let trackingConfig: TrackingConfig = { ...DEFAULT_TRACKING_CONFIG };
 let mouthConfig: MouthConfig = { ...DEFAULT_MOUTH_CONFIG };
+let armConfig: ArmPoseConfig = { ...DEFAULT_ARM_CONFIG };
 
 let activeFaces: FaceSet = loadFacesFromStorage() ?? guessStarterFaces(currentSkin);
 let facesCustomized = loadFacesFromStorage() !== null;
@@ -77,11 +82,15 @@ model.setFace8x8(activeFaces.normal, facesCustomized || currentSkin.hdScale === 
 scene.add(model.root);
 
 const faceTracker = new FaceTracker();
+const poseTracker = new PoseTracker();
 const pipeline = new TrackingPipeline();
 const mic = new MicManager();
 const mouthTracker = new MouthTracker();
+const armSolver = new ArmPoseSolver();
 
 let latestRawSample: RawFaceSample | null = null;
+let latestFacePose: ProcessedFacePose = { ...NEUTRAL_POSE };
+let latestPoseOutput: PoseDetectionOutput | null = null;
 let lastBlinkLeft = false;
 let lastBlinkRight = false;
 let trackingNote = 'Tracking off';
@@ -168,7 +177,7 @@ const faceEditor = new FaceEditorModal({
   },
 });
 
-const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, {
+const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, armConfig, {
   onUploadClick: () => fileInput.click(),
   onLoadUsername: async (username) => {
     try {
@@ -191,7 +200,10 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, {
     if (webcam.isActive()) {
       webcam.stop();
       pipeline.reset();
+      armSolver.reset();
       latestRawSample = null;
+      latestFacePose = { ...NEUTRAL_POSE };
+      latestPoseOutput = null;
       lastBlinkLeft = false;
       lastBlinkRight = false;
       model.resetFacePose();
@@ -208,15 +220,19 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, {
       updateStatusPill();
       await webcam.start(trackingConfig.cameraId);
       await refreshDevices();
-      trackingNote = 'Loading face model...';
+      trackingNote = 'Loading models...';
       updateStatusPill();
-      await faceTracker.init();
+      await Promise.all([
+        faceTracker.init(),
+        armConfig.enabled ? poseTracker.init(armConfig.poseModel) : Promise.resolve(),
+      ]);
       pipeline.reset();
+      armSolver.reset();
       syncPreviewVisibility();
       studioGui.setWebcamButtonLabel(true);
       trackingNote = 'Tracking active';
       updateStatusPill();
-      ui.showToast('Face tracking active (press C to calibrate)');
+      ui.showToast('Face & pose tracking active (press C to calibrate)');
     } catch (err) {
       webcam.stop();
       syncPreviewVisibility();
@@ -270,6 +286,19 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, {
     });
   },
   onOpenFaceEditor: () => faceEditor.open(),
+  onArmConfigChange: (next) => {
+    const modelChanged = next.poseModel !== armConfig.poseModel;
+    const enabledNow = next.enabled && !armConfig.enabled;
+    armConfig = next;
+    if (webcam.isActive() && next.enabled && (modelChanged || enabledNow)) {
+      void poseTracker.init(next.poseModel).catch((err) => {
+        ui.showToast(err instanceof Error ? err.message : 'Failed to load pose model.', true);
+      });
+    }
+    if (!next.enabled) {
+      latestPoseOutput = null;
+    }
+  },
 });
 
 updateStatusPill();
@@ -346,13 +375,16 @@ function animate(now = performance.now()): void {
 
   let faceAvail = false;
   if (webcam.isActive()) {
-    const detected = faceTracker.detect(webcamVideo, now);
-    if (detected) {
-      latestRawSample = detected.sample;
-      preview.draw(detected.landmarks, trackingConfig.previewOverlay);
+    const faceOut = faceTracker.detect(webcamVideo, now);
+    const poseOut = armConfig.enabled ? poseTracker.detect(webcamVideo, now) : null;
+    if (poseOut) latestPoseOutput = poseOut;
 
-      const { pose, status } = pipeline.step(detected.sample, dt, trackingConfig);
-      model.applyFacePose(pose);
+    if (faceOut) {
+      latestRawSample = faceOut.sample;
+      preview.draw(faceOut.landmarks, trackingConfig.previewOverlay, latestPoseOutput?.landmarks);
+
+      const { pose, status } = pipeline.step(faceOut.sample, dt, trackingConfig);
+      latestFacePose = pose;
       lastBlinkLeft = pose.blinkLeft;
       lastBlinkRight = pose.blinkRight;
 
@@ -391,6 +423,17 @@ function animate(now = performance.now()): void {
     mouthRes.displayState,
     mouthRes.activeSourceLabel,
   );
+
+  const armOutput = armSolver.step(
+    armConfig.enabled && webcam.isActive() ? latestPoseOutput?.worldLandmarks : undefined,
+    armConfig.enabled && webcam.isActive() ? latestPoseOutput?.landmarks : undefined,
+    dt,
+    trackingConfig.mirror,
+    mouthRes.mouthState === 'normal' ? 0 : mouthRes.level,
+    armConfig,
+  );
+
+  model.applyRigPose(latestFacePose, armOutput);
 
   const composedFace = composeFace8x8(
     activeFaces,

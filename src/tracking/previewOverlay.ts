@@ -25,7 +25,11 @@ export class PreviewOverlay {
     this.wrap.classList.toggle('mirrored', mirror);
   }
 
-  draw(landmarks: NormalizedLandmark[] | undefined, mode: PreviewOverlayMode): void {
+  draw(
+    landmarks: NormalizedLandmark[] | undefined,
+    mode: PreviewOverlayMode,
+    poseLandmarks?: { x: number; y: number; visibility?: number }[],
+  ): void {
     const w = this.video.videoWidth || 320;
     const h = this.video.videoHeight || 240;
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -34,7 +38,30 @@ export class PreviewOverlay {
     }
 
     this.ctx.clearRect(0, 0, w, h);
-    if (!landmarks || landmarks.length === 0 || mode === 'off') return;
+    if (mode === 'off') return;
+
+    if (poseLandmarks && poseLandmarks.length >= 17) {
+      const armPairs: [number, number][] = [
+        [11, 12],
+        [11, 13],
+        [13, 15],
+        [12, 14],
+        [14, 16],
+      ];
+      this.ctx.strokeStyle = '#fbbf24';
+      this.ctx.lineWidth = 2;
+      this.ctx.beginPath();
+      for (const [ia, ib] of armPairs) {
+        const a = poseLandmarks[ia];
+        const b = poseLandmarks[ib];
+        if (!a || !b || (a.visibility ?? 1) < 0.3 || (b.visibility ?? 1) < 0.3) continue;
+        this.ctx.moveTo(a.x * w, a.y * h);
+        this.ctx.lineTo(b.x * w, b.y * h);
+      }
+      this.ctx.stroke();
+    }
+
+    if (!landmarks || landmarks.length === 0) return;
 
     if (mode === 'points') {
       this.ctx.fillStyle = '#2dd4bf';

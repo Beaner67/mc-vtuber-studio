@@ -2,6 +2,7 @@ import GUI, { type Controller } from 'lil-gui';
 import type { ArmMode, ModelConfig, OuterLayerMode, ShadingMode } from '../model/MinecraftModel';
 import type { PreviewOverlayMode, PreviewSize, TrackingConfig } from '../tracking/math';
 import type { MouthConfig, MouthSource } from '../tracking/mouth';
+import type { ArmPoseConfig, PoseModelComplexity } from '../tracking/poseMath';
 import type { CameraDeviceOption } from '../tracking/webcam';
 import type { AudioDeviceOption } from '../audio/mic';
 
@@ -18,12 +19,14 @@ export interface GuiCallbacks {
   onToggleMic: () => Promise<void>;
   onMouthConfigChange: (config: MouthConfig) => void;
   onOpenFaceEditor: () => void;
+  onArmConfigChange: (config: ArmPoseConfig) => void;
 }
 
 export function createStudioGui(
   initialModel: ModelConfig,
   initialTracking: TrackingConfig,
   initialMouth: MouthConfig,
+  initialArms: ArmPoseConfig,
   callbacks: GuiCallbacks,
 ) {
   const gui = new GUI({ title: 'Minecraft VTuber', width: 290 });
@@ -46,6 +49,7 @@ export function createStudioGui(
     ...initialModel,
     ...initialTracking,
     ...initialMouth,
+    ...initialArms,
   };
 
   const emitModel = () => {
@@ -91,6 +95,21 @@ export function createStudioGui(
       mouthHoldMs: state.mouthHoldMs,
       talkingThreshold: state.talkingThreshold,
       loudThreshold: state.loudThreshold,
+    });
+  };
+
+  const emitArms = () => {
+    callbacks.onArmConfigChange({
+      enabled: state.enabled,
+      poseModel: state.poseModel as PoseModelComplexity,
+      depthAmount: state.depthAmount,
+      armSmoothing: state.armSmoothing,
+      visibilityThreshold: state.visibilityThreshold,
+      handTwist: state.handTwist,
+      breathing: state.breathing,
+      armSway: state.armSway,
+      talkingBob: state.talkingBob,
+      restingElbowDeg: state.restingElbowDeg,
     });
   };
 
@@ -169,6 +188,22 @@ export function createStudioGui(
   mouthFolder.add(state, 'loudThreshold', 0.2, 0.95, 0.02).name('Loud Thresh').onChange(emitMouth);
   mouthFolder.add(state, 'mouthHoldMs', 0, 600, 20).name('Hold Time (ms)').onChange(emitMouth);
   mouthFolder.add(state, 'openFaceEditor').name('Edit 8×8 Faces...');
+  mouthFolder.close();
+
+  // Phase 4: Arms & Idle Animation
+  const armsFolder = gui.addFolder('Arms & Pose');
+  armsFolder.add(state, 'enabled').name('Track Arms').onChange(emitArms);
+  armsFolder.add(state, 'poseModel', ['lite', 'full']).name('Pose Model').onChange(emitArms);
+  armsFolder.add(state, 'depthAmount', 0, 2.0, 0.05).name('Depth Amount').onChange(emitArms);
+  armsFolder.add(state, 'armSmoothing', 0, 0.95, 0.05).name('Arm Smoothing').onChange(emitArms);
+  armsFolder.add(state, 'visibilityThreshold', 0, 0.9, 0.05).name('Visibility Thresh').onChange(emitArms);
+  armsFolder.add(state, 'handTwist', 0, 1.5, 0.05).name('Hand Twist').onChange(emitArms);
+
+  const idleFolder = gui.addFolder('Idle Animation');
+  idleFolder.add(state, 'breathing', 0, 1, 0.05).name('Breathing').onChange(emitArms);
+  idleFolder.add(state, 'armSway', 0, 1, 0.05).name('Arm Sway').onChange(emitArms);
+  idleFolder.add(state, 'talkingBob', 0, 1, 0.05).name('Talking Bob').onChange(emitArms);
+  idleFolder.add(state, 'restingElbowDeg', 0, 60, 1).name('Resting Elbow (°)').onChange(emitArms);
 
   const buildDeviceMap = (devices: { deviceId: string; label: string }[]) => {
     const opts: Record<string, string> = { Default: '' };

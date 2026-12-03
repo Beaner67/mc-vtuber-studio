@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ParsedSkin } from '../skin/skinLoader';
 import type { ProcessedFacePose } from '../tracking/math';
+import type { ArmRigOutput } from '../tracking/poseMath';
 import { hexToRgb, type FaceGrid } from '../faces/faceModel';
 import { getSkinPartLayout, type PartUVBox } from './skinMapping';
 import {
@@ -163,6 +164,39 @@ export class MinecraftModel {
 
     const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
     this.bodyPivot.position.set(pose.leanX, baseBodyY + pose.leanY, pose.leanZ);
+  }
+
+  applyRigPose(face: ProcessedFacePose, arms: ArmRigOutput): void {
+    this.headPivot.rotation.set(
+      face.headPitch + arms.talkBobPitch * 0.4,
+      face.headYaw,
+      face.headRoll,
+      'YXZ',
+    );
+    this.bodyPivot.rotation.set(
+      face.bodyPitch + arms.idleBreathPitch + arms.talkBobPitch * 0.5,
+      face.bodyYaw,
+      face.bodyRoll,
+      'YXZ',
+    );
+
+    const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
+    this.bodyPivot.position.set(
+      face.leanX,
+      baseBodyY + face.leanY + arms.idleBreathY + arms.talkBobY,
+      face.leanZ,
+    );
+
+    this.leftArmPivot.quaternion.copy(arms.leftUpperQuat);
+    this.leftForearmPivot.quaternion.copy(arms.leftForeQuat);
+    this.rightArmPivot.quaternion.copy(arms.rightUpperQuat);
+    this.rightForearmPivot.quaternion.copy(arms.rightForeQuat);
+
+    if (this.config.elbowBendDeg > 0 && !arms.leftTracked && !arms.rightTracked) {
+      const testBend = -(this.config.elbowBendDeg * Math.PI) / 180;
+      this.leftForearmPivot.rotation.x = testBend;
+      this.rightForearmPivot.rotation.x = testBend;
+    }
   }
 
   resetFacePose(): void {

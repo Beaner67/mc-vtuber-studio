@@ -278,7 +278,7 @@ export class TrackingPipeline {
     this.lyFilter.setMinCutoff(cutoff * 0.8);
     this.lzFilter.setMinCutoff(cutoff * 0.8);
 
-    const mirrorSign = cfg.mirror ? 1 : -1;
+    const mirrorSign = cfg.mirror ? -1 : 1;
     const nodSign = cfg.invertNod ? -1 : 1;
 
     const targetYaw = clamp((raw.yaw - this.calYaw) * cfg.sensitivity * mirrorSign, -1.1, 1.1);

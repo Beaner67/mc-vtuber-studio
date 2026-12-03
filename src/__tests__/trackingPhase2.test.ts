@@ -40,21 +40,21 @@ describe('Phase 2: TrackingPipeline', () => {
     expect(aligned.headYaw).toBeCloseTo(0, 3);
     expect(aligned.headPitch).toBeCloseTo(0, 3);
 
-    // Turn +0.4 rad from calibrated neutral
+    // Turn +0.4 rad from calibrated neutral (mirror=true negates X/yaw to mirror screen)
     let turned = pipeline.step(sample({ yaw: 0.6, pitch: 0.1, roll: 0.05 }), 0.016, cfg).pose;
     for (let i = 0; i < 10; i++) {
       turned = pipeline.step(sample({ yaw: 0.6, pitch: 0.1, roll: 0.05 }), 0.016, cfg).pose;
     }
-    expect(turned.headYaw).toBeGreaterThan(0.2);
-    expect(turned.bodyYaw).toBeGreaterThan(0.1);
+    expect(turned.headYaw).toBeLessThan(-0.2);
+    expect(turned.bodyYaw).toBeLessThan(-0.1);
 
-    // Non-mirrored + inverted nod flips signs
+    // Non-mirrored + inverted nod flips signs relative to mirrored
     const unmirrored = pipeline.step(sample({ yaw: 0.6, pitch: 0.1 }), 0.016, {
       ...cfg,
       mirror: false,
       invertNod: true,
     }).pose;
-    expect(unmirrored.headYaw).toBeLessThan(0);
+    expect(unmirrored.headYaw).toBeGreaterThan(0);
     expect(unmirrored.headPitch).toBeLessThan(0);
   });
 
@@ -95,7 +95,7 @@ describe('Phase 2: TrackingPipeline', () => {
     const held = pipeline.step(sample({ hasFace: false }), 0.1, cfg);
     expect(held.status).toBe('held');
     const heldYaw = held.pose.headYaw;
-    expect(heldYaw).toBeGreaterThan(0.3);
+    expect(Math.abs(heldYaw)).toBeGreaterThan(0.3);
 
     // Advance past 1.0s delay -> starts re-centring
     let recentered = held;
