@@ -211,6 +211,20 @@ async function fetchImageCanvas(url: string): Promise<HTMLCanvasElement> {
   return imageToCanvas(img);
 }
 
+export async function loadSkinFromDataUrl(dataUrl: string, label: string): Promise<ParsedSkin> {
+  const canvas = await fetchImageCanvas(dataUrl);
+  return skinFromCanvas(canvas, label);
+}
+
+export function skinToDataUrl(skin: ParsedSkin): string | null {
+  try {
+    if (skin.width > 256) return null;
+    return skin.canvas.toDataURL('image/png');
+  } catch {
+    return null;
+  }
+}
+
 export async function loadSkinFromUsername(rawUsername: string): Promise<ParsedSkin> {
   const username = rawUsername.trim();
   if (!/^[A-Za-z0-9_]{1,16}$/.test(username)) {

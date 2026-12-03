@@ -22,6 +22,8 @@
       </div>
     </div>
 
+    <div id="perf-readout" class="perf-readout">0 FPS</div>
+
     <div id="preview-wrap" class="preview-wrap" data-size="medium" hidden>
       <video id="webcam-video" autoplay muted playsinline></video>
       <canvas id="preview-overlay"></canvas>
@@ -31,6 +33,7 @@
     <div id="drop-overlay" class="drop-overlay" hidden>Drop a Minecraft skin PNG</div>
     <input id="skin-file-input" type="file" accept="image/png,image/*" hidden />
     <input id="bg-file-input" type="file" accept="image/*,video/*" hidden />
+    <input id="settings-file-input" type="file" accept="application/json,.json" hidden />
 
     <dialog id="face-editor-dialog" class="face-dialog" closedby="any" aria-labelledby="face-editor-title">
       <div class="face-dialog-head">

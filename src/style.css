@@ -117,6 +117,21 @@ html.transparent-bg body {
   background: #fbbf24;
 }
 
+.perf-readout {
+  position: fixed;
+  top: 94px;
+  left: 12px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #94a3b8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 10;
+}
+
 .preview-wrap {
   position: fixed;
   bottom: 12px;
@@ -297,6 +312,7 @@ html.transparent-bg body {
 .toast[hidden],
 .status-pill[hidden],
 .mouth-meter[hidden],
+.perf-readout[hidden],
 .preview-wrap[hidden] {
   display: none;
 }

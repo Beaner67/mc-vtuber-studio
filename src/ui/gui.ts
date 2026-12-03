@@ -6,6 +6,8 @@ import type { ArmPoseConfig, PoseModelComplexity } from '../tracking/poseMath';
 import type { BackgroundConfig, BackgroundFit, BackgroundType } from '../scene/background';
 import type { CustomLightSpec, LightingConfig } from '../scene/lighting';
 import type { CameraConfig, CameraPreset } from '../scene/camera';
+import type { CameraResolutionPreset, PerformanceConfig, ShadowQuality } from '../perf/performance';
+import type { SavedAppState } from '../storage/settingsStore';
 import type { CameraDeviceOption } from '../tracking/webcam';
 import type { AudioDeviceOption } from '../audio/mic';
 
@@ -31,16 +33,15 @@ export interface GuiCallbacks {
   onUpdateLight: (spec: CustomLightSpec) => void;
   onRemoveLight: (id: string) => void;
   onCameraConfigChange: (config: CameraConfig, presetChanged: boolean) => void;
+  onPerfConfigChange: (config: PerformanceConfig) => void;
+  onFastPreset: () => void;
+  onExportSettings: () => void;
+  onImportSettingsClick: () => void;
+  onResetAll: () => void;
 }
 
 export function createStudioGui(
-  initialModel: ModelConfig,
-  initialTracking: TrackingConfig,
-  initialMouth: MouthConfig,
-  initialArms: ArmPoseConfig,
-  initialBg: BackgroundConfig,
-  initialLighting: LightingConfig,
-  initialCamera: CameraConfig,
+  initial: SavedAppState,
   callbacks: GuiCallbacks,
 ) {
   const gui = new GUI({ title: 'Minecraft VTuber', width: 290 });
@@ -67,13 +68,18 @@ export function createStudioGui(
       const spec = callbacks.onAddLight();
       addCustomLightFolder(spec);
     },
-    ...initialModel,
-    ...initialTracking,
-    ...initialMouth,
-    ...initialArms,
-    ...initialBg,
-    ...initialLighting,
-    ...initialCamera,
+    fastPreset: () => callbacks.onFastPreset(),
+    exportSettings: () => callbacks.onExportSettings(),
+    importSettings: () => callbacks.onImportSettingsClick(),
+    resetAll: () => callbacks.onResetAll(),
+    ...initial.model,
+    ...initial.tracking,
+    ...initial.mouth,
+    ...initial.arms,
+    ...initial.background,
+    ...initial.lighting,
+    ...initial.camera,
+    ...initial.performance,
   };
 
   const emitModel = () => {
@@ -177,6 +183,18 @@ export function createStudioGui(
       },
       presetChanged,
     );
+  };
+
+  const emitPerf = () => {
+    callbacks.onPerfConfigChange({
+      showReadout: state.showReadout,
+      cameraResolution: state.cameraResolution as CameraResolutionPreset,
+      cameraFps: Number(state.cameraFps),
+      armEveryNFrames: state.armEveryNFrames,
+      renderScale: state.renderScale,
+      fpsCap: Number(state.fpsCap),
+      shadowQuality: state.shadowQuality as ShadowQuality,
+    });
   };
 
   // Phase 1: Skin & Model
@@ -307,8 +325,11 @@ export function createStudioGui(
   lightFolder.add(state, 'addLight').name('Add Custom Light');
   lightFolder.close();
 
+  const customLightFolders: GUI[] = [];
+
   function addCustomLightFolder(spec: CustomLightSpec) {
     const f = lightFolder.addFolder(spec.id);
+    customLightFolders.push(f);
     const lState = {
       ...spec,
       remove: () => {
@@ -325,6 +346,10 @@ export function createStudioGui(
     f.add(lState, 'remove').name('Remove Light');
   }
 
+  for (const spec of initial.customLights) {
+    addCustomLightFolder(spec);
+  }
+
   const camFolder = gui.addFolder('Camera');
   camFolder
     .add(state, 'preset', ['head', 'upper', 'full'])
@@ -334,6 +359,27 @@ export function createStudioGui(
   camFolder.add(state, 'lockCamera').name('Lock Camera').onChange(() => emitCamera(false));
   camFolder.add(state, 'floorShadow').name('Floor Shadow').onChange(emitLighting);
   camFolder.close();
+
+  // Phase 6: Performance & Saving
+  const perfFolder = gui.addFolder('Performance');
+  perfFolder.add(state, 'showReadout').name('Show FPS & Timing').onChange(emitPerf);
+  perfFolder.add(state, 'fastPreset').name('Apply Fast Preset');
+  perfFolder
+    .add(state, 'cameraResolution', ['320x240', '640x480', '1280x720'])
+    .name('Camera Resolution')
+    .onChange(emitPerf);
+  perfFolder.add(state, 'cameraFps', { '15 FPS': 15, '24 FPS': 24, '30 FPS': 30, '60 FPS': 60 }).name('Camera FPS').onChange(emitPerf);
+  perfFolder.add(state, 'armEveryNFrames', 1, 6, 1).name('Arm Every N Frame').onChange(emitPerf);
+  perfFolder.add(state, 'renderScale', 0.5, 2.0, 0.1).name('Render Scale').onChange(emitPerf);
+  perfFolder.add(state, 'fpsCap', { Uncapped: 0, '24 FPS': 24, '30 FPS': 30, '60 FPS': 60 }).name('FPS Cap').onChange(emitPerf);
+  perfFolder.add(state, 'shadowQuality', ['off', 'low', 'medium', 'high']).name('Shadow Quality').onChange(emitPerf);
+  perfFolder.close();
+
+  const saveFolder = gui.addFolder('Save & Load');
+  saveFolder.add(state, 'exportSettings').name('Export Settings (.json)');
+  saveFolder.add(state, 'importSettings').name('Import Settings (.json)');
+  saveFolder.add(state, 'resetAll').name('Reset All Settings');
+  saveFolder.close();
 
   const buildDeviceMap = (devices: { deviceId: string; label: string }[]) => {
     const opts: Record<string, string> = { Default: '' };
@@ -365,6 +411,28 @@ export function createStudioGui(
     setBackgroundType(nextType: BackgroundType) {
       state.type = nextType;
       bgTypeCtrl.updateDisplay();
+    },
+    syncAll(saved: SavedAppState) {
+      while (customLightFolders.length > 0) {
+        customLightFolders.pop()?.destroy();
+      }
+      Object.assign(
+        state,
+        saved.model,
+        saved.tracking,
+        saved.mouth,
+        saved.arms,
+        saved.background,
+        saved.lighting,
+        saved.camera,
+        saved.performance,
+      );
+      for (const spec of saved.customLights) {
+        addCustomLightFolder(spec);
+      }
+      for (const c of gui.controllersRecursive()) {
+        c.updateDisplay();
+      }
     },
   };
 }

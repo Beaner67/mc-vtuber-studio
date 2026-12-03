@@ -1,4 +1,5 @@
 import type { FaceExpressionState } from '../tracking/mouth';
+import type { PerfSample } from '../perf/performance';
 
 export class UiOverlay {
   private statusEl = document.getElementById('status-pill') as HTMLElement;
@@ -8,11 +9,13 @@ export class UiOverlay {
   private mouthFillEl = document.getElementById('mouth-meter-fill') as HTMLElement;
   private mouthTalkMark = document.getElementById('mouth-mark-talk') as HTMLElement;
   private mouthLoudMark = document.getElementById('mouth-mark-loud') as HTMLElement;
+  private perfEl = document.getElementById('perf-readout') as HTMLElement;
   private previewEl = document.getElementById('preview-wrap') as HTMLElement;
   private toastEl = document.getElementById('toast') as HTMLElement;
   private dropEl = document.getElementById('drop-overlay') as HTMLElement;
   private toastTimer = 0;
   private previewShouldShow = false;
+  private perfShouldShow = true;
   private uiHidden = false;
 
   setStatus(text: string): void {
@@ -32,6 +35,19 @@ export class UiOverlay {
     this.mouthFillEl.dataset.state = displayState;
     this.mouthTalkMark.style.left = `${Math.round(talkingThreshold * 100)}%`;
     this.mouthLoudMark.style.left = `${Math.round(Math.max(talkingThreshold + 0.05, loudThreshold) * 100)}%`;
+  }
+
+  setPerfVisible(visible: boolean): void {
+    this.perfShouldShow = visible;
+    this.perfEl.hidden = this.uiHidden || !this.perfShouldShow;
+  }
+
+  updatePerfReadout(sample: PerfSample, trackingActive: boolean): void {
+    if (trackingActive) {
+      this.perfEl.textContent = `${sample.fps} FPS • ${sample.frameMs.toFixed(1)}ms (face ${sample.faceMs.toFixed(1)} • pose ${sample.poseMs.toFixed(1)} • gpu ${sample.renderMs.toFixed(1)})`;
+    } else {
+      this.perfEl.textContent = `${sample.fps} FPS • ${sample.frameMs.toFixed(1)}ms (render ${sample.renderMs.toFixed(1)})`;
+    }
   }
 
   setPreviewVisible(visible: boolean): void {
@@ -62,6 +78,7 @@ export class UiOverlay {
     this.uiHidden = hidden;
     this.statusEl.hidden = hidden;
     this.mouthMeterEl.hidden = hidden;
+    this.perfEl.hidden = hidden || !this.perfShouldShow;
     this.previewEl.hidden = hidden || !this.previewShouldShow;
   }
 }

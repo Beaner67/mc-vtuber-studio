@@ -24,6 +24,9 @@ export class WebcamManager {
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement;
   private desiredDeviceId = '';
+  private desiredWidth = 640;
+  private desiredHeight = 480;
+  private desiredFps = 30;
   private active = false;
   private reconnectTimer = 0;
   private callbacks: WebcamCallbacks;
@@ -37,8 +40,11 @@ export class WebcamManager {
     return this.active;
   }
 
-  async start(deviceId = ''): Promise<void> {
+  async start(deviceId = '', width = 640, height = 480, fps = 30): Promise<void> {
     this.desiredDeviceId = deviceId;
+    this.desiredWidth = width;
+    this.desiredHeight = height;
+    this.desiredFps = fps;
     this.active = true;
     window.clearTimeout(this.reconnectTimer);
     await this.openStream(deviceId);
@@ -48,8 +54,9 @@ export class WebcamManager {
     this.stopStreamOnly();
 
     const videoConstraint: MediaTrackConstraints = {
-      width: { ideal: 640 },
-      height: { ideal: 480 },
+      width: { ideal: this.desiredWidth },
+      height: { ideal: this.desiredHeight },
+      frameRate: { ideal: this.desiredFps },
       ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'user' }),
     };
 
@@ -60,7 +67,12 @@ export class WebcamManager {
       // If an exact deviceId vanished, fall back to default camera once
       if (deviceId) {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+          video: {
+            width: { ideal: this.desiredWidth },
+            height: { ideal: this.desiredHeight },
+            frameRate: { ideal: this.desiredFps },
+            facingMode: 'user',
+          },
           audio: false,
         });
       } else {
@@ -106,6 +118,16 @@ export class WebcamManager {
     this.desiredDeviceId = deviceId;
     if (this.active) {
       await this.openStream(deviceId);
+    }
+  }
+
+  async reconfigure(width: number, height: number, fps: number): Promise<void> {
+    const changed = width !== this.desiredWidth || height !== this.desiredHeight || fps !== this.desiredFps;
+    this.desiredWidth = width;
+    this.desiredHeight = height;
+    this.desiredFps = fps;
+    if (this.active && changed) {
+      await this.openStream(this.desiredDeviceId);
     }
   }
 
