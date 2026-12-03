@@ -8,12 +8,26 @@ import {
   type ParsedSkin,
 } from './skin/skinLoader';
 import { DEFAULT_MODEL_CONFIG, MinecraftModel, type ModelConfig } from './model/MinecraftModel';
-import { createPhase1Gui } from './ui/gui';
+import {
+  DEFAULT_TRACKING_CONFIG,
+  TrackingPipeline,
+  type RawFaceSample,
+  type TrackingConfig,
+} from './tracking/math';
+import { listVideoDevices, WebcamManager } from './tracking/webcam';
+import { PreviewOverlay } from './tracking/previewOverlay';
+import { FaceTracker } from './tracking/faceTracker';
+import { createStudioGui } from './ui/gui';
 import { UiOverlay } from './ui/notifications';
 
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
 const fileInput = document.getElementById('skin-file-input') as HTMLInputElement;
+const previewWrap = document.getElementById('preview-wrap') as HTMLElement;
+const webcamVideo = document.getElementById('webcam-video') as HTMLVideoElement;
+const previewCanvas = document.getElementById('preview-overlay') as HTMLCanvasElement;
+
 const ui = new UiOverlay();
+const preview = new PreviewOverlay(previewWrap, webcamVideo, previewCanvas);
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -32,7 +46,6 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.update();
 
-// Basic 3-point lighting so lit/roughness vs unlit shading is clear
 const hemiLight = new THREE.HemisphereLight(0xffffff, 0x334155, 1.0);
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
 keyLight.position.set(2.5, 4, 3);
@@ -41,16 +54,43 @@ rimLight.position.set(-2.5, 2, -3);
 scene.add(hemiLight, keyLight, rimLight);
 
 let currentSkin: ParsedSkin = createPlaceholderSkin();
-let config: ModelConfig = { ...DEFAULT_MODEL_CONFIG };
-const model = new MinecraftModel(currentSkin, config);
+let modelConfig: ModelConfig = { ...DEFAULT_MODEL_CONFIG };
+let trackingConfig: TrackingConfig = { ...DEFAULT_TRACKING_CONFIG };
+const model = new MinecraftModel(currentSkin, modelConfig);
 scene.add(model.root);
+
+const faceTracker = new FaceTracker();
+const pipeline = new TrackingPipeline();
+let latestRawSample: RawFaceSample | null = null;
+let trackingNote = 'Tracking off';
 
 function updateStatusPill(): void {
   const armLabel = model.isSlimEffective() ? 'slim' : 'classic';
   const format = currentSkin.isLegacy64x32
     ? '64x32'
     : `${currentSkin.width}x${currentSkin.height}`;
-  ui.setStatus(`${currentSkin.label} (${format}, ${armLabel})`);
+  ui.setStatus(`${currentSkin.label} (${format}, ${armLabel}) • ${trackingNote}`);
+}
+
+const webcam = new WebcamManager(webcamVideo, {
+  onStatus: (msg) => {
+    trackingNote = msg;
+    updateStatusPill();
+    ui.showToast(msg);
+  },
+  onReconnected: () => {
+    trackingNote = 'Tracking active';
+    updateStatusPill();
+    ui.showToast('Camera reconnected');
+  },
+  onError: (msg) => {
+    ui.showToast(msg, true);
+  },
+});
+
+function syncPreviewVisibility(): void {
+  preview.setState(webcam.isActive(), trackingConfig.previewSize, trackingConfig.mirror);
+  ui.setPreviewVisible(webcam.isActive() && trackingConfig.previewSize !== 'hidden');
 }
 
 function applySkin(next: ParsedSkin): void {
@@ -69,7 +109,25 @@ async function handleFile(file: File): Promise<void> {
   }
 }
 
-const { gui } = createPhase1Gui(config, {
+async function refreshCameras(): Promise<void> {
+  try {
+    const devices = await listVideoDevices();
+    studioGui.setCameraOptions(devices);
+  } catch {
+    // Ignore permission-denied enumerate errors before webcam start
+  }
+}
+
+function calibratePose(): void {
+  if (!webcam.isActive() || !latestRawSample?.hasFace) {
+    ui.showToast('Look at the camera to calibrate', true);
+    return;
+  }
+  pipeline.calibrate(latestRawSample);
+  ui.showToast('Calibrated neutral pose');
+}
+
+const studioGui = createStudioGui(modelConfig, trackingConfig, {
   onUploadClick: () => fileInput.click(),
   onLoadUsername: async (username) => {
     try {
@@ -83,14 +141,73 @@ const { gui } = createPhase1Gui(config, {
   onResetPlaceholder: () => {
     applySkin(createPlaceholderSkin());
   },
-  onConfigChange: (next) => {
-    config = next;
-    model.updateConfig(config);
+  onModelConfigChange: (next) => {
+    modelConfig = next;
+    model.updateConfig(modelConfig);
     updateStatusPill();
+  },
+  onToggleWebcam: async () => {
+    if (webcam.isActive()) {
+      webcam.stop();
+      pipeline.reset();
+      latestRawSample = null;
+      model.resetFacePose();
+      preview.draw(undefined, 'off');
+      syncPreviewVisibility();
+      studioGui.setWebcamButtonLabel(false);
+      trackingNote = 'Tracking off';
+      updateStatusPill();
+      return;
+    }
+
+    try {
+      trackingNote = 'Starting camera...';
+      updateStatusPill();
+      await webcam.start(trackingConfig.cameraId);
+      await refreshCameras();
+      trackingNote = 'Loading face model...';
+      updateStatusPill();
+      await faceTracker.init();
+      pipeline.reset();
+      syncPreviewVisibility();
+      studioGui.setWebcamButtonLabel(true);
+      trackingNote = 'Tracking active';
+      updateStatusPill();
+      ui.showToast('Face tracking active (press C to calibrate)');
+    } catch (err) {
+      webcam.stop();
+      syncPreviewVisibility();
+      studioGui.setWebcamButtonLabel(false);
+      trackingNote = 'Tracking off';
+      updateStatusPill();
+      ui.showToast(err instanceof Error ? err.message : 'Unable to start webcam tracking.', true);
+    }
+  },
+  onCameraChange: async (deviceId) => {
+    if (!webcam.isActive()) return;
+    try {
+      await webcam.switchCamera(deviceId);
+      ui.showToast('Switched camera');
+    } catch (err) {
+      ui.showToast(err instanceof Error ? err.message : 'Failed to switch camera.', true);
+    }
+  },
+  onCalibrate: calibratePose,
+  onResetCalibration: () => {
+    pipeline.resetCalibration();
+    ui.showToast('Calibration cleared');
+  },
+  onTrackingConfigChange: (next) => {
+    trackingConfig = next;
+    syncPreviewVisibility();
   },
 });
 
 updateStatusPill();
+void refreshCameras();
+navigator.mediaDevices?.addEventListener('devicechange', () => {
+  void refreshCameras();
+});
 
 fileInput.addEventListener('change', () => {
   const file = fileInput.files?.[0];
@@ -98,7 +215,6 @@ fileInput.addEventListener('change', () => {
   fileInput.value = '';
 });
 
-// Full-window drag-and-drop
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => {
   e.preventDefault();
@@ -120,19 +236,28 @@ window.addEventListener('drop', (e) => {
   if (file) void handleFile(file);
 });
 
-// H hides/shows UI
 let uiHidden = false;
 window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-  if (e.key.toLowerCase() === 'h') {
+  const target = e.target;
+  if (
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'search' || target.type === 'number'))
+  ) {
+    return;
+  }
+  const key = e.key.toLowerCase();
+  if (key === 'h') {
     uiHidden = !uiHidden;
     ui.setUiHidden(uiHidden);
     if (uiHidden) {
-      gui.hide();
+      studioGui.gui.hide();
       ui.showToast('UI hidden — press H to show');
     } else {
-      gui.show();
+      studioGui.gui.show();
+      ui.hideToast();
     }
+  } else if (key === 'c') {
+    calibratePose();
   }
 });
 
@@ -142,8 +267,39 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-function animate(): void {
+let lastFrameTime = performance.now();
+let lastFaceStatus: string = 'ok';
+
+function animate(now = performance.now()): void {
   requestAnimationFrame(animate);
+  const dt = Math.max(1e-3, Math.min(0.1, (now - lastFrameTime) / 1000));
+  lastFrameTime = now;
+
+  if (webcam.isActive()) {
+    const detected = faceTracker.detect(webcamVideo, now);
+    if (detected) {
+      latestRawSample = detected.sample;
+      preview.draw(detected.landmarks, trackingConfig.previewOverlay);
+
+      const { pose, status } = pipeline.step(detected.sample, dt, trackingConfig);
+      model.applyFacePose(pose);
+
+      if (status !== lastFaceStatus) {
+        lastFaceStatus = status;
+        if (status === 'held') {
+          trackingNote = 'Face lost — holding';
+          updateStatusPill();
+        } else if (status === 'recentering') {
+          trackingNote = 'Face lost — re-centring';
+          updateStatusPill();
+        } else if (status === 'ok') {
+          trackingNote = 'Tracking active';
+          updateStatusPill();
+        }
+      }
+    }
+  }
+
   controls.update();
   renderer.render(scene, camera);
 }

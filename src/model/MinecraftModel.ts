@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ParsedSkin } from '../skin/skinLoader';
-import { getSkinPartLayout, type PartUVBox } from './skinMapping';
+import type { ProcessedFacePose } from '../tracking/math';
+import { getSkinPartLayout, sampleSkinRGBA, type PartUVBox } from './skinMapping';
 import {
   buildInnerVoxelGeometry,
   buildOuterFlatGeometry,
@@ -58,6 +59,15 @@ export class MinecraftModel {
   private flatLitMat: THREE.MeshStandardMaterial;
   private flatUnlitMat: THREE.MeshBasicMaterial;
 
+  private eyelidGeo: THREE.PlaneGeometry;
+  private eyelidLeftMat: THREE.MeshStandardMaterial;
+  private eyelidLeftUnlitMat: THREE.MeshBasicMaterial;
+  private eyelidRightMat: THREE.MeshStandardMaterial;
+  private eyelidRightUnlitMat: THREE.MeshBasicMaterial;
+  private eyelidLeft: THREE.Mesh;
+  private eyelidRight: THREE.Mesh;
+  private headCenterGroup = new THREE.Group();
+
   constructor(skin: ParsedSkin, config: ModelConfig) {
     this.skin = skin;
     this.config = { ...config };
@@ -84,7 +94,21 @@ export class MinecraftModel {
       side: THREE.DoubleSide,
     });
 
+    this.eyelidGeo = new THREE.PlaneGeometry(2 * PIXEL_UNIT, 2 * PIXEL_UNIT);
+    this.eyelidLeftMat = new THREE.MeshStandardMaterial({ roughness: this.config.roughness, metalness: 0.05 });
+    this.eyelidLeftUnlitMat = new THREE.MeshBasicMaterial();
+    this.eyelidRightMat = new THREE.MeshStandardMaterial({ roughness: this.config.roughness, metalness: 0.05 });
+    this.eyelidRightUnlitMat = new THREE.MeshBasicMaterial();
+
+    this.eyelidLeft = new THREE.Mesh(this.eyelidGeo, this.eyelidLeftMat);
+    this.eyelidRight = new THREE.Mesh(this.eyelidGeo, this.eyelidRightMat);
+    this.eyelidLeft.userData.isEyelid = 'left';
+    this.eyelidRight.userData.isEyelid = 'right';
+    this.eyelidLeft.visible = false;
+    this.eyelidRight.visible = false;
+
     this.syncTexture();
+    this.syncEyelidColors();
     this.rebuildGeometry();
     this.applyTransformOnly();
   }
@@ -98,6 +122,7 @@ export class MinecraftModel {
   setSkin(skin: ParsedSkin): void {
     this.skin = skin;
     this.syncTexture();
+    this.syncEyelidColors();
     this.rebuildGeometry();
     this.applyTransformOnly();
   }
@@ -116,6 +141,8 @@ export class MinecraftModel {
     if (prev.roughness !== next.roughness) {
       this.innerLitMat.roughness = next.roughness;
       this.flatLitMat.roughness = next.roughness;
+      this.eyelidLeftMat.roughness = next.roughness;
+      this.eyelidRightMat.roughness = next.roughness;
     }
 
     if (needsRebuild) {
@@ -126,6 +153,39 @@ export class MinecraftModel {
 
     this.applyTransformOnly();
     return { rebuilt: needsRebuild };
+  }
+
+  applyFacePose(pose: ProcessedFacePose): void {
+    this.headPivot.rotation.set(pose.headPitch, pose.headYaw, pose.headRoll, 'YXZ');
+    this.bodyPivot.rotation.set(pose.bodyPitch, pose.bodyYaw, pose.bodyRoll, 'YXZ');
+
+    const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
+    this.bodyPivot.position.set(pose.leanX, baseBodyY + pose.leanY, pose.leanZ);
+
+    this.eyelidLeft.visible = pose.blinkLeft;
+    this.eyelidRight.visible = pose.blinkRight;
+  }
+
+  resetFacePose(): void {
+    this.headPivot.rotation.set(0, 0, 0);
+    this.bodyPivot.rotation.set(0, 0, 0);
+    const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
+    this.bodyPivot.position.set(0, baseBodyY, 0);
+    this.eyelidLeft.visible = false;
+    this.eyelidRight.visible = false;
+  }
+
+  private syncEyelidColors(): void {
+    const s = this.skin.hdScale;
+    const rightCol = sampleSkinRGBA(this.skin.pixels, this.skin.width, this.skin.height, 9 * s, 10 * s);
+    const leftCol = sampleSkinRGBA(this.skin.pixels, this.skin.width, this.skin.height, 14 * s, 10 * s);
+
+    const setMatColor = (lit: THREE.MeshStandardMaterial, unlit: THREE.MeshBasicMaterial, r: number, g: number, b: number) => {
+      lit.color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+      unlit.color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+    };
+    setMatColor(this.eyelidRightMat, this.eyelidRightUnlitMat, rightCol.r, rightCol.g, rightCol.b);
+    setMatColor(this.eyelidLeftMat, this.eyelidLeftUnlitMat, leftCol.r, leftCol.g, leftCol.b);
   }
 
   private syncTexture(): void {
@@ -155,9 +215,16 @@ export class MinecraftModel {
   private applyMaterialMode(): void {
     const innerMat = this.getInnerMat();
     const flatMat = this.getFlatMat();
+    const lit = this.config.shading === 'lit';
     this.root.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      obj.material = obj.userData.isFlatOuter ? flatMat : innerMat;
+      if (obj.userData.isEyelid === 'left') {
+        obj.material = lit ? this.eyelidLeftMat : this.eyelidLeftUnlitMat;
+      } else if (obj.userData.isEyelid === 'right') {
+        obj.material = lit ? this.eyelidRightMat : this.eyelidRightUnlitMat;
+      } else {
+        obj.material = obj.userData.isFlatOuter ? flatMat : innerMat;
+      }
     });
   }
 
@@ -224,13 +291,14 @@ export class MinecraftModel {
 
   private clearChildGeometries(): void {
     this.root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
+      if (obj instanceof THREE.Mesh && obj !== this.eyelidLeft && obj !== this.eyelidRight) {
         obj.geometry.dispose();
       }
     });
     this.root.clear();
     this.bodyPivot.clear();
     this.headPivot.clear();
+    this.headCenterGroup.clear();
     this.rightArmPivot.clear();
     this.rightForearmPivot.clear();
     this.leftArmPivot.clear();
@@ -257,8 +325,15 @@ export class MinecraftModel {
     // Head
     this.headPivot.position.set(0, 12 * PIXEL_UNIT, 0);
     const head = this.createPartGroup(parts.head, parts.hat);
-    head.position.set(0, 4 * PIXEL_UNIT, 0);
-    this.headPivot.add(head);
+    this.headCenterGroup.position.set(0, 4 * PIXEL_UNIT, 0);
+    this.headCenterGroup.add(head);
+
+    this.eyelidRight.position.set(-2 * PIXEL_UNIT, 0, 4.02 * PIXEL_UNIT);
+    this.eyelidLeft.position.set(2 * PIXEL_UNIT, 0, 4.02 * PIXEL_UNIT);
+    this.headCenterGroup.add(this.eyelidRight, this.eyelidLeft);
+    this.applyMaterialMode();
+
+    this.headPivot.add(this.headCenterGroup);
     this.bodyPivot.add(this.headPivot);
 
     // Right arm (-X side)
@@ -298,6 +373,11 @@ export class MinecraftModel {
 
   dispose(): void {
     this.clearChildGeometries();
+    this.eyelidGeo.dispose();
+    this.eyelidLeftMat.dispose();
+    this.eyelidLeftUnlitMat.dispose();
+    this.eyelidRightMat.dispose();
+    this.eyelidRightUnlitMat.dispose();
     this.skinTexture?.dispose();
     this.innerLitMat.dispose();
     this.innerUnlitMat.dispose();

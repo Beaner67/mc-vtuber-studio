@@ -36,6 +36,45 @@ body {
   z-index: 10;
 }
 
+.preview-wrap {
+  position: fixed;
+  bottom: 12px;
+  left: 12px;
+  width: 240px;
+  aspect-ratio: 4 / 3;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  z-index: 10;
+  pointer-events: none;
+}
+
+.preview-wrap[data-size='small'] {
+  width: 160px;
+}
+
+.preview-wrap[data-size='medium'] {
+  width: 240px;
+}
+
+.preview-wrap[data-size='large'] {
+  width: 320px;
+}
+
+.preview-wrap.mirrored {
+  transform: scaleX(-1);
+}
+
+#webcam-video,
+#preview-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 .toast {
   position: fixed;
   bottom: 16px;
@@ -73,6 +112,7 @@ body {
 
 .drop-overlay[hidden],
 .toast[hidden],
-.status-pill[hidden] {
+.status-pill[hidden],
+.preview-wrap[hidden] {
   display: none;
 }
