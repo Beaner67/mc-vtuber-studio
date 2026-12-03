@@ -42,6 +42,7 @@ export interface GuiCallbacks {
   onImportSettingsClick: () => void;
   onResetAll: () => void;
   onCopyOverlayUrl: (url: string) => void;
+  onToggleUi: () => void;
 }
 
 export function createStudioGui(
@@ -80,6 +81,7 @@ export function createStudioGui(
     resetAll: () => callbacks.onResetAll(),
     overlayUrl: `${window.location.origin}/overlay`,
     copyOverlayUrl: () => callbacks.onCopyOverlayUrl(state.overlayUrl),
+    toggleUi: () => callbacks.onToggleUi(),
     overlayCountText: '0 connected',
     ...initial.model,
     ...initial.tracking,
@@ -206,6 +208,8 @@ export function createStudioGui(
     });
   };
 
+  gui.add(state, 'toggleUi').name('Hide UI (H)');
+
   // Phase 9: Model Type selector (Minecraft skin vs Custom VRM)
   const modelTypeCtrl = gui
     .add(state, 'modelType', { 'Minecraft skin': 'minecraft', 'Custom VRM': 'vrm' })
@@ -254,7 +258,7 @@ export function createStudioGui(
 
   // Phase 2: Face Tracking
   const trackingFolder = gui.addFolder('Webcam & Preview');
-  const webcamBtn = trackingFolder.add(state, 'toggleWebcam').name('Start Webcam');
+  const webcamBtn = trackingFolder.add(state, 'toggleWebcam').name('Start Webcam (W)');
   let cameraCtrl: Controller = trackingFolder
     .add(state, 'cameraId', { Default: '' })
     .name('Camera')
@@ -434,7 +438,7 @@ export function createStudioGui(
   return {
     gui,
     setWebcamButtonLabel(running: boolean) {
-      webcamBtn.name(running ? 'Stop Webcam' : 'Start Webcam');
+      webcamBtn.name(running ? 'Stop Webcam (W)' : 'Start Webcam (W)');
     },
     setMicButtonLabel(running: boolean) {
       micBtn.name(running ? 'Stop Mic' : 'Start Mic');

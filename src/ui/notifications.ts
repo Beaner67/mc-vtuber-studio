@@ -10,6 +10,8 @@ export class UiOverlay {
   private mouthTalkMark = document.getElementById('mouth-mark-talk') as HTMLElement;
   private mouthLoudMark = document.getElementById('mouth-mark-loud') as HTMLElement;
   private perfEl = document.getElementById('perf-readout') as HTMLElement;
+  private webcamBtnEl = document.getElementById('webcam-toggle-btn') as HTMLButtonElement;
+  private webcamLabelEl = document.getElementById('webcam-toggle-label') as HTMLElement;
   private previewEl = document.getElementById('preview-wrap') as HTMLElement;
   private toastEl = document.getElementById('toast') as HTMLElement;
   private dropEl = document.getElementById('drop-overlay') as HTMLElement;
@@ -74,11 +76,23 @@ export class UiOverlay {
     this.dropEl.hidden = !visible;
   }
 
+  onWebcamToggleClick(handler: () => void): void {
+    this.webcamBtnEl.addEventListener('click', handler);
+  }
+
+  setWebcamState(state: 'off' | 'starting' | 'on'): void {
+    this.webcamBtnEl.disabled = state === 'starting';
+    this.webcamBtnEl.dataset.active = state === 'on' ? 'true' : 'false';
+    this.webcamLabelEl.textContent =
+      state === 'starting' ? 'Starting...' : state === 'on' ? 'Stop Webcam (W)' : 'Start Webcam (W)';
+  }
+
   setUiHidden(hidden: boolean): void {
     this.uiHidden = hidden;
     this.statusEl.hidden = hidden;
     this.mouthMeterEl.hidden = hidden;
     this.perfEl.hidden = hidden || !this.perfShouldShow;
+    this.webcamBtnEl.hidden = hidden;
     this.previewEl.hidden = hidden || !this.previewShouldShow;
   }
 }

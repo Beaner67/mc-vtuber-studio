@@ -454,6 +454,88 @@ function calibratePose(): void {
   ui.showToast('Calibrated neutral pose');
 }
 
+let uiHidden = false;
+function toggleUiHidden(): void {
+  uiHidden = !uiHidden;
+  ui.setUiHidden(uiHidden);
+  if (uiHidden) {
+    studioGui?.gui.hide();
+    ui.showToast('UI hidden — press H to show');
+  } else {
+    studioGui?.gui.show();
+    ui.hideToast();
+  }
+}
+
+let webcamToggling = false;
+async function toggleWebcam(): Promise<void> {
+  if (webcamToggling) return;
+  webcamToggling = true;
+  try {
+    if (webcam.isActive()) {
+      webcam.stop();
+      workerTracker?.resetState();
+      pipeline.reset();
+      armSolver.reset();
+      latestRawSample = null;
+      latestFacePose = { ...NEUTRAL_POSE };
+      latestPoseLandmarks = undefined;
+      latestPoseWorldLandmarks = undefined;
+      lastBlinkLeft = false;
+      lastBlinkRight = false;
+      model.resetFacePose();
+      preview.draw(undefined, 'off');
+      syncPreviewVisibility();
+      studioGui?.setWebcamButtonLabel(false);
+      ui.setWebcamState('off');
+      trackingNote = 'Tracking off';
+      updateStatusPill();
+      return;
+    }
+
+    try {
+      ui.setWebcamState('starting');
+      trackingNote = 'Starting camera...';
+      updateStatusPill();
+      const { width, height } = parseResolution(perfConfig.cameraResolution);
+      await webcam.start(trackingConfig.cameraId, width, height, perfConfig.cameraFps);
+      await refreshDevices();
+      trackingNote = 'Loading models (worker)...';
+      updateStatusPill();
+      if (!workerTracker) {
+        const { WorkerTrackerClient } = await import('./tracking/workerTracker');
+        workerTracker = new WorkerTrackerClient();
+      }
+      // Initialize sequentially so MediaPipe's global ModuleFactory loader does not race
+      const connections = await workerTracker.initFace();
+      if (armConfig.enabled) {
+        await workerTracker.initPose(armConfig.poseModel);
+      }
+      preview.setConnections(connections);
+      workerTracker.resetState();
+      pipeline.reset();
+      armSolver.reset();
+      syncPreviewVisibility();
+      studioGui?.setWebcamButtonLabel(true);
+      ui.setWebcamState('on');
+      trackingNote = 'Tracking active';
+      updateStatusPill();
+      ui.showToast('Face & pose tracking active (C calibrate • W stop)');
+    } catch (err) {
+      console.error('Webcam tracking init failed:', err);
+      webcam.stop();
+      syncPreviewVisibility();
+      studioGui?.setWebcamButtonLabel(false);
+      ui.setWebcamState('off');
+      trackingNote = 'Tracking off';
+      updateStatusPill();
+      ui.showToast(err instanceof Error ? err.message : 'Unable to start webcam tracking.', true);
+    }
+  } finally {
+    webcamToggling = false;
+  }
+}
+
 const faceEditor = new FaceEditorModal({
   getFaces: () => cloneFaceSet(activeFaces),
   onChange: (next) => {
@@ -496,63 +578,8 @@ const studioGui = isOverlayMode
         updateStatusPill();
         scheduleSave();
       },
-      onToggleWebcam: async () => {
-        if (webcam.isActive()) {
-          webcam.stop();
-          workerTracker?.resetState();
-          pipeline.reset();
-          armSolver.reset();
-          latestRawSample = null;
-          latestFacePose = { ...NEUTRAL_POSE };
-          latestPoseLandmarks = undefined;
-          latestPoseWorldLandmarks = undefined;
-          lastBlinkLeft = false;
-          lastBlinkRight = false;
-          model.resetFacePose();
-          preview.draw(undefined, 'off');
-          syncPreviewVisibility();
-          studioGui?.setWebcamButtonLabel(false);
-          trackingNote = 'Tracking off';
-          updateStatusPill();
-          return;
-        }
-
-        try {
-          trackingNote = 'Starting camera...';
-          updateStatusPill();
-          const { width, height } = parseResolution(perfConfig.cameraResolution);
-          await webcam.start(trackingConfig.cameraId, width, height, perfConfig.cameraFps);
-          await refreshDevices();
-          trackingNote = 'Loading models (worker)...';
-          updateStatusPill();
-          if (!workerTracker) {
-            const { WorkerTrackerClient } = await import('./tracking/workerTracker');
-            workerTracker = new WorkerTrackerClient();
-          }
-          // Initialize sequentially so MediaPipe's global ModuleFactory loader does not race
-          const connections = await workerTracker.initFace();
-          if (armConfig.enabled) {
-            await workerTracker.initPose(armConfig.poseModel);
-          }
-          preview.setConnections(connections);
-          workerTracker.resetState();
-          pipeline.reset();
-          armSolver.reset();
-          syncPreviewVisibility();
-          studioGui?.setWebcamButtonLabel(true);
-          trackingNote = 'Tracking active';
-          updateStatusPill();
-          ui.showToast('Face & pose tracking active in worker (press C to calibrate)');
-        } catch (err) {
-          console.error('Webcam tracking init failed:', err);
-          webcam.stop();
-          syncPreviewVisibility();
-          studioGui?.setWebcamButtonLabel(false);
-          trackingNote = 'Tracking off';
-          updateStatusPill();
-          ui.showToast(err instanceof Error ? err.message : 'Unable to start webcam tracking.', true);
-        }
-      },
+      onToggleWebcam: toggleWebcam,
+      onToggleUi: toggleUiHidden,
       onCameraChange: async (deviceId) => {
         if (!webcam.isActive()) return;
         try {
@@ -793,6 +820,9 @@ if (isOverlayMode) {
   });
 } else {
   ui.setPerfVisible(perfConfig.showReadout);
+  ui.onWebcamToggleClick(() => {
+    void toggleWebcam();
+  });
   updateStatusPill();
   void refreshDevices();
   navigator.mediaDevices?.addEventListener('devicechange', () => {
@@ -899,27 +929,28 @@ if (isOverlayMode) {
     if (file) void handleDroppedOrSelectedFile(file);
   });
 
-  let uiHidden = false;
   window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (document.getElementById('face-editor-dialog')?.hasAttribute('open')) return;
     const target = e.target;
     if (
       target instanceof HTMLTextAreaElement ||
-      (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'search' || target.type === 'number'))
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLInputElement &&
+        !['checkbox', 'radio', 'range', 'button'].includes(target.type)) ||
+      (target instanceof HTMLElement && target.isContentEditable)
     ) {
       return;
     }
     const key = e.key.toLowerCase();
     if (key === 'h') {
-      uiHidden = !uiHidden;
-      ui.setUiHidden(uiHidden);
-      if (uiHidden) {
-        studioGui?.gui.hide();
-        ui.showToast('UI hidden — press H to show');
-      } else {
-        studioGui?.gui.show();
-        ui.hideToast();
-      }
+      e.preventDefault();
+      toggleUiHidden();
+    } else if (key === 'w') {
+      e.preventDefault();
+      void toggleWebcam();
     } else if (key === 'c') {
+      e.preventDefault();
       calibratePose();
     }
   });

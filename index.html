@@ -8,21 +8,27 @@
   <body>
     <div id="bg-layer" class="bg-layer" aria-hidden="true"></div>
     <canvas id="scene" aria-label="3D Minecraft avatar viewport"></canvas>
-    <div id="status-pill" class="status-pill" role="status">Placeholder (classic)</div>
+    <div class="hud-top-left">
+      <div id="status-pill" class="status-pill" role="status">Placeholder (classic)</div>
 
-    <div id="mouth-meter" class="mouth-meter" aria-label="Mouth activity meter">
-      <div class="mouth-meter-head">
-        <span id="mouth-state-label">normal</span>
-        <span id="mouth-source-label">off</span>
+      <div id="mouth-meter" class="mouth-meter" aria-label="Mouth activity meter">
+        <div class="mouth-meter-head">
+          <span id="mouth-state-label">normal</span>
+          <span id="mouth-source-label">off</span>
+        </div>
+        <div class="mouth-meter-track">
+          <div id="mouth-meter-fill" class="mouth-meter-fill"></div>
+          <div id="mouth-mark-talk" class="mouth-mark mouth-mark-talk"></div>
+          <div id="mouth-mark-loud" class="mouth-mark mouth-mark-loud"></div>
+        </div>
       </div>
-      <div class="mouth-meter-track">
-        <div id="mouth-meter-fill" class="mouth-meter-fill"></div>
-        <div id="mouth-mark-talk" class="mouth-mark mouth-mark-talk"></div>
-        <div id="mouth-mark-loud" class="mouth-mark mouth-mark-loud"></div>
-      </div>
+
+      <div id="perf-readout" class="perf-readout">0 FPS</div>
+      <button id="webcam-toggle-btn" type="button" class="webcam-toggle-btn" data-active="false">
+        <span class="webcam-dot" aria-hidden="true"></span>
+        <span id="webcam-toggle-label">Start Webcam (W)</span>
+      </button>
     </div>
-
-    <div id="perf-readout" class="perf-readout">0 FPS</div>
 
     <div id="preview-wrap" class="preview-wrap" data-size="medium" hidden>
       <video id="webcam-video" autoplay muted playsinline></video>
