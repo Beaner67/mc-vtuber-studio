@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",
+    "@pixiv/three-vrm": "^3.6.1",
     "lil-gui": "^0.20.0",
     "three": "^0.174.0",
     "ws": "^8.23.1"

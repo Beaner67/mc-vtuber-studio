@@ -1,4 +1,5 @@
 import { DEFAULT_MODEL_CONFIG, type ModelConfig } from '../model/MinecraftModel';
+import type { ModelType } from '../model/VrmModel';
 import { DEFAULT_TRACKING_CONFIG, type TrackingConfig } from '../tracking/math';
 import { DEFAULT_MOUTH_CONFIG, type MouthConfig } from '../tracking/mouth';
 import { DEFAULT_ARM_CONFIG, type ArmPoseConfig } from '../tracking/poseMath';
@@ -16,6 +17,7 @@ export const SETTINGS_STORAGE_KEY = 'mc-vtuber:settings:v1';
 
 export interface SavedAppState {
   version: 1;
+  modelType: ModelType;
   model: ModelConfig;
   tracking: TrackingConfig;
   mouth: MouthConfig;
@@ -33,6 +35,7 @@ export interface SavedAppState {
 export function createDefaultState(): SavedAppState {
   return {
     version: 1,
+    modelType: 'minecraft',
     model: { ...DEFAULT_MODEL_CONFIG },
     tracking: { ...DEFAULT_TRACKING_CONFIG },
     mouth: { ...DEFAULT_MOUTH_CONFIG },
@@ -55,6 +58,7 @@ export function mergeWithDefaults(raw: unknown): SavedAppState {
 
   return {
     version: 1,
+    modelType: obj.modelType === 'vrm' ? 'vrm' : 'minecraft',
     model: { ...def.model, ...(obj.model ?? {}) },
     tracking: { ...def.tracking, ...(obj.tracking ?? {}) },
     mouth: { ...def.mouth, ...(obj.mouth ?? {}) },

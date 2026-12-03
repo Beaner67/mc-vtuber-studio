@@ -1,5 +1,6 @@
 import GUI, { type Controller } from 'lil-gui';
 import type { ArmMode, ModelConfig, OuterLayerMode, ShadingMode } from '../model/MinecraftModel';
+import type { ModelType } from '../model/VrmModel';
 import type { PreviewOverlayMode, PreviewSize, TrackingConfig } from '../tracking/math';
 import type { MouthConfig, MouthSource } from '../tracking/mouth';
 import type { ArmPoseConfig, PoseModelComplexity } from '../tracking/poseMath';
@@ -12,6 +13,8 @@ import type { CameraDeviceOption } from '../tracking/webcam';
 import type { AudioDeviceOption } from '../audio/mic';
 
 export interface GuiCallbacks {
+  onModelTypeChange: (type: ModelType) => void;
+  onUploadVrmClick: () => void;
   onUploadClick: () => void;
   onLoadUsername: (username: string) => Promise<void>;
   onResetPlaceholder: () => void;
@@ -47,6 +50,8 @@ export function createStudioGui(
 ) {
   const gui = new GUI({ title: 'Minecraft VTuber', width: 290 });
   const state = {
+    modelType: initial.modelType,
+    uploadVrm: () => callbacks.onUploadVrmClick(),
     username: '',
     uploadSkin: () => callbacks.onUploadClick(),
     loadUsername: () => {
@@ -201,6 +206,16 @@ export function createStudioGui(
     });
   };
 
+  // Phase 9: Model Type selector (Minecraft skin vs Custom VRM)
+  const modelTypeCtrl = gui
+    .add(state, 'modelType', { 'Minecraft skin': 'minecraft', 'Custom VRM': 'vrm' })
+    .name('Model type')
+    .onChange((val: ModelType) => {
+      syncModelTypeVisibility(val);
+      callbacks.onModelTypeChange(val);
+    });
+  const uploadVrmCtrl = gui.add(state, 'uploadVrm').name('Upload VRM (.vrm)');
+
   // Phase 1: Skin & Model
   const skinFolder = gui.addFolder('Skin');
   skinFolder.add(state, 'uploadSkin').name('Upload Skin (.png)');
@@ -223,6 +238,19 @@ export function createStudioGui(
   elbowFolder.add(state, 'elbowRow', 1, 11, 1).name('Joint Row').onChange(emitModel);
   elbowFolder.add(state, 'elbowBendDeg', 0, 120, 1).name('Test Bend (°)').onChange(emitModel);
   elbowFolder.close();
+
+  function syncModelTypeVisibility(type: ModelType) {
+    if (type === 'vrm') {
+      uploadVrmCtrl.show();
+      skinFolder.hide();
+      elbowFolder.hide();
+    } else {
+      uploadVrmCtrl.hide();
+      skinFolder.show();
+      elbowFolder.show();
+    }
+  }
+  syncModelTypeVisibility(initial.modelType);
 
   // Phase 2: Face Tracking
   const trackingFolder = gui.addFolder('Webcam & Preview');
@@ -423,6 +451,11 @@ export function createStudioGui(
       state.type = nextType;
       bgTypeCtrl.updateDisplay();
     },
+    setModelType(nextType: ModelType) {
+      state.modelType = nextType;
+      syncModelTypeVisibility(nextType);
+      modelTypeCtrl.updateDisplay();
+    },
     showObsSection(url: string) {
       state.overlayUrl = url;
       overlayUrlCtrl.updateDisplay();
@@ -438,6 +471,7 @@ export function createStudioGui(
       }
       Object.assign(
         state,
+        { modelType: saved.modelType },
         saved.model,
         saved.tracking,
         saved.mouth,
@@ -447,6 +481,7 @@ export function createStudioGui(
         saved.camera,
         saved.performance,
       );
+      syncModelTypeVisibility(saved.modelType);
       for (const spec of saved.customLights) {
         addCustomLightFolder(spec);
       }

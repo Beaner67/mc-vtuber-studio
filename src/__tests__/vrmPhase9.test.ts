@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest';
+import * as THREE from 'three';
+import { mapArmQuatsToVrm } from '../model/VrmModel';
+
+describe('Phase 9: Custom VRM Arm Mapping', () => {
+  it('maps downward-rest identity arms to VRM T-pose downward hanging arms', () => {
+    const outUpper = new THREE.Quaternion();
+    const outLower = new THREE.Quaternion();
+    const id = new THREE.Quaternion();
+
+    // Left arm in VRM T-pose starts along +X; rotating by outUpper should point straight down (-Y)
+    mapArmQuatsToVrm(id, id, true, outUpper, outLower);
+    const leftDir = new THREE.Vector3(1, 0, 0).applyQuaternion(outUpper);
+    expect(leftDir.y).toBeCloseTo(-1, 5);
+    expect(Math.abs(leftDir.x)).toBeLessThan(1e-5);
+
+    // Right arm in VRM T-pose starts along -X; rotating by outUpper should point straight down (-Y)
+    mapArmQuatsToVrm(id, id, false, outUpper, outLower);
+    const rightDir = new THREE.Vector3(-1, 0, 0).applyQuaternion(outUpper);
+    expect(rightDir.y).toBeCloseTo(-1, 5);
+    expect(Math.abs(rightDir.x)).toBeLessThan(1e-5);
+  });
+
+  it('maps forward Minecraft elbow bend (-90 deg X) into forward VRM forearm bend (+Z)', () => {
+    const outUpper = new THREE.Quaternion();
+    const outLower = new THREE.Quaternion();
+    const upperDown = new THREE.Quaternion();
+    const foreForward = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+
+    mapArmQuatsToVrm(upperDown, foreForward, true, outUpper, outLower);
+    const worldFore = new THREE.Vector3(1, 0, 0).applyQuaternion(outLower).applyQuaternion(outUpper);
+    expect(worldFore.z).toBeCloseTo(1, 5);
+    expect(Math.abs(worldFore.y)).toBeLessThan(1e-5);
+  });
+});

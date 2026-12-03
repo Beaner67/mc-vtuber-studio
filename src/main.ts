@@ -10,6 +10,7 @@ import {
   type ParsedSkin,
 } from './skin/skinLoader';
 import { MinecraftModel, type ModelConfig } from './model/MinecraftModel';
+import type { ModelType, VrmModel } from './model/VrmModel';
 import {
   NEUTRAL_POSE,
   TrackingPipeline,
@@ -63,6 +64,7 @@ const isOverlayMode =
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
 const bgLayer = document.getElementById('bg-layer') as HTMLElement;
 const fileInput = document.getElementById('skin-file-input') as HTMLInputElement;
+const vrmFileInput = document.getElementById('vrm-file-input') as HTMLInputElement;
 const bgFileInput = document.getElementById('bg-file-input') as HTMLInputElement;
 const settingsFileInput = document.getElementById('settings-file-input') as HTMLInputElement;
 const previewWrap = document.getElementById('preview-wrap') as HTMLElement;
@@ -75,6 +77,8 @@ const bgController = new BackgroundController(bgLayer);
 
 const initialSaved = loadStateFromStorage();
 
+let modelType: ModelType = 'minecraft';
+let vrmModel: VrmModel | null = null;
 let modelConfig: ModelConfig = { ...initialSaved.model };
 let trackingConfig: TrackingConfig = { ...initialSaved.tracking };
 let mouthConfig: MouthConfig = { ...initialSaved.mouth };
@@ -118,6 +122,7 @@ function applyShadowSettings(): void {
   }
   lighting.applyConfig(lightingConfig, renderer);
   model?.setShadowsEnabled(lightingConfig.shadows);
+  vrmModel?.setShadowsEnabled(lightingConfig.shadows);
 }
 
 bgController.applyConfig(bgConfig);
@@ -176,6 +181,7 @@ let remoteShowFaceOverlay = true;
 function collectCurrentState(): SavedAppState {
   return {
     version: 1,
+    modelType,
     model: { ...modelConfig },
     tracking: { ...trackingConfig },
     mouth: { ...mouthConfig },
@@ -203,11 +209,61 @@ function scheduleSave(): void {
 }
 
 function updateStatusPill(): void {
+  if (modelType === 'vrm') {
+    const label = vrmModel ? `${vrmModel.label} (VRM)` : 'No VRM loaded';
+    ui.setStatus(`${label} • ${trackingNote}`);
+    return;
+  }
   const armLabel = model.isSlimEffective() ? 'slim' : 'classic';
   const format = currentSkin.isLegacy64x32
     ? '64x32'
     : `${currentSkin.width}x${currentSkin.height}`;
   ui.setStatus(`${currentSkin.label} (${format}, ${armLabel}) • ${trackingNote}`);
+}
+
+function setActiveModelType(nextType: ModelType): void {
+  modelType = nextType;
+  if (nextType === 'vrm') {
+    model.root.visible = false;
+    if (vrmModel) {
+      vrmModel.root.visible = true;
+    } else {
+      ui.showToast('Drop or upload a .vrm file');
+    }
+  } else {
+    if (vrmModel) vrmModel.root.visible = false;
+    model.root.visible = true;
+  }
+  updateStatusPill();
+  scheduleSave();
+}
+
+async function handleVrmFile(file: File): Promise<void> {
+  try {
+    ui.showToast(`Loading ${file.name}...`);
+    const { VrmModel } = await import('./model/VrmModel');
+    const nextVrm = await VrmModel.loadFromFile(file);
+    if (vrmModel) {
+      scene.remove(vrmModel.root);
+      vrmModel.dispose();
+    }
+    vrmModel = nextVrm;
+    vrmModel.setScale(modelConfig.scale);
+    vrmModel.setShadowsEnabled(lightingConfig.shadows);
+    scene.add(vrmModel.root);
+    modelType = 'vrm';
+    model.root.visible = false;
+    vrmModel.root.visible = true;
+    studioGui?.setModelType('vrm');
+    updateStatusPill();
+    if (vrmModel.capabilities.unsupported.length > 0) {
+      ui.showToast(`Loaded ${vrmModel.label} (missing: ${vrmModel.capabilities.unsupported.join(', ')})`);
+    } else {
+      ui.showToast(`Loaded ${vrmModel.label} (VRM)`);
+    }
+  } catch (err) {
+    ui.showToast(err instanceof Error ? err.message : 'Failed to load VRM model.', true);
+  }
 }
 
 const webcam = new WebcamManager(webcamVideo, {
@@ -235,6 +291,10 @@ function applySkin(next: ParsedSkin, preserveFaces = false): void {
   currentSkin = next;
   skinDataUrl = skinToDataUrl(next);
   model.setSkin(next);
+  modelType = 'minecraft';
+  model.root.visible = true;
+  if (vrmModel) vrmModel.root.visible = false;
+  studioGui?.setModelType('minecraft');
   if (!preserveFaces) {
     activeFaces = guessStarterFaces(next);
     facesCustomized = false;
@@ -260,6 +320,9 @@ function handleBackgroundFile(file: File): void {
 }
 
 async function applyImportedState(imported: SavedAppState, fromRemote = false): Promise<void> {
+  modelType = imported.modelType === 'vrm' && vrmModel ? 'vrm' : 'minecraft';
+  model.root.visible = modelType === 'minecraft';
+  if (vrmModel) vrmModel.root.visible = modelType === 'vrm';
   modelConfig = { ...imported.model };
   trackingConfig = { ...imported.tracking };
   mouthConfig = { ...imported.mouth };
@@ -332,6 +395,11 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
 }
 
 async function handleDroppedOrSelectedFile(file: File): Promise<void> {
+  if (file.name.toLowerCase().endsWith('.vrm')) {
+    await handleVrmFile(file);
+    return;
+  }
+
   if (file.name.toLowerCase().endsWith('.json') || file.type === 'application/json') {
     try {
       const imported = parseImportedSettings(await file.text());
@@ -399,6 +467,8 @@ const faceEditor = new FaceEditorModal({
 const studioGui = isOverlayMode
   ? null
   : createStudioGui(collectCurrentState(), {
+      onModelTypeChange: (nextType) => setActiveModelType(nextType),
+      onUploadVrmClick: () => vrmFileInput.click(),
       onUploadClick: () => fileInput.click(),
       onLoadUsername: async (username) => {
         try {
@@ -413,6 +483,7 @@ const studioGui = isOverlayMode
       onModelConfigChange: (next) => {
         modelConfig = next;
         model.updateConfig(modelConfig);
+        vrmModel?.setScale(modelConfig.scale);
         updateStatusPill();
         scheduleSave();
       },
@@ -638,6 +709,13 @@ const studioGui = isOverlayMode
         clearStoredFaces();
         void clearBackgroundBlob().catch(() => {});
         if (obsClient) void obsClient.clearServerBackground();
+        if (vrmModel) {
+          scene.remove(vrmModel.root);
+          vrmModel.dispose();
+          vrmModel = null;
+        }
+        modelType = 'minecraft';
+        model.root.visible = true;
         bgController.dispose();
         const def = createDefaultState();
         void applyImportedState(def).then(() => {
@@ -757,6 +835,12 @@ if (isOverlayMode) {
     const file = fileInput.files?.[0];
     if (file) void handleDroppedOrSelectedFile(file);
     fileInput.value = '';
+  });
+
+  vrmFileInput.addEventListener('change', () => {
+    const file = vrmFileInput.files?.[0];
+    if (file) void handleVrmFile(file);
+    vrmFileInput.value = '';
   });
 
   bgFileInput.addEventListener('change', () => {
@@ -919,8 +1003,6 @@ function animate(now = performance.now()): void {
     armConfig,
   );
 
-  model.applyRigPose(latestFacePose, armOutput);
-
   const composedFace = composeFace8x8(
     activeFaces,
     mouthRes.mouthState,
@@ -933,7 +1015,13 @@ function animate(now = performance.now()): void {
     mouthRes.mouthState !== 'normal' ||
     lastBlinkLeft ||
     lastBlinkRight;
-  model.setFace8x8(composedFace, showOverlay);
+
+  if (modelType === 'vrm' && vrmModel) {
+    vrmModel.applyFrame(latestFacePose, armOutput, mouthRes, dt);
+  } else {
+    model.applyRigPose(latestFacePose, armOutput);
+    model.setFace8x8(composedFace, showOverlay);
+  }
 
   if (obsClient && connectedOverlays > 0) {
     obsClient.sendPose({
