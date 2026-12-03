@@ -22,7 +22,7 @@ import { PreviewOverlay } from './tracking/previewOverlay';
 import { FaceTracker } from './tracking/faceTracker';
 import { listAudioDevices, MicManager } from './audio/mic';
 import { MouthTracker, type MouthConfig } from './tracking/mouth';
-import { ArmPoseSolver, type ArmPoseConfig } from './tracking/poseMath';
+import { ArmPoseSolver, type ArmPoseConfig, type ArmRigOutput } from './tracking/poseMath';
 import { PoseTracker, type PoseDetectionOutput } from './tracking/poseTracker';
 import { BackgroundController, type BackgroundConfig } from './scene/background';
 import { SceneLighting, type CustomLightSpec, type LightingConfig } from './scene/lighting';
@@ -49,11 +49,17 @@ import {
   composeFace8x8,
   guessStarterFaces,
   saveFacesToStorage,
+  type FaceGrid,
   type FaceSet,
 } from './faces/faceModel';
 import { FaceEditorModal } from './faces/faceEditor';
+import { ObsClient, type ObsPoseMessage } from './obs/obsClient';
 import { createStudioGui } from './ui/gui';
 import { UiOverlay } from './ui/notifications';
+
+const isOverlayMode =
+  window.location.pathname === '/overlay' ||
+  new URLSearchParams(window.location.search).has('overlay');
 
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
 const bgLayer = document.getElementById('bg-layer') as HTMLElement;
@@ -124,6 +130,7 @@ let facesCustomized = Boolean(initialSaved.faces);
 
 const model = new MinecraftModel(currentSkin, modelConfig);
 model.setFace8x8(activeFaces.normal, facesCustomized || currentSkin.hdScale === 1);
+model.setShadowsEnabled(lightingConfig.shadows);
 scene.add(model.root);
 applyShadowSettings();
 
@@ -142,6 +149,30 @@ let lastBlinkLeft = false;
 let lastBlinkRight = false;
 let trackingNote = 'Tracking off';
 let persistTimer = 0;
+
+let obsClient: ObsClient | null = null;
+let connectedOverlays = 0;
+
+// Overlay mode cached pose objects
+const remoteLeftUpper = new THREE.Quaternion();
+const remoteLeftFore = new THREE.Quaternion();
+const remoteRightUpper = new THREE.Quaternion();
+const remoteRightFore = new THREE.Quaternion();
+let remoteArmPose: ArmRigOutput = {
+  leftUpperQuat: remoteLeftUpper,
+  leftForeQuat: remoteLeftFore,
+  rightUpperQuat: remoteRightUpper,
+  rightForeQuat: remoteRightFore,
+  idleBreathY: 0,
+  idleBreathPitch: 0,
+  talkBobY: 0,
+  talkBobPitch: 0,
+  leftTracked: false,
+  rightTracked: false,
+};
+let remoteFacePose: ProcessedFacePose = { ...NEUTRAL_POSE };
+let remoteFaceGrid: FaceGrid | null = null;
+let remoteShowFaceOverlay = true;
 
 function collectCurrentState(): SavedAppState {
   return {
@@ -164,7 +195,11 @@ function collectCurrentState(): SavedAppState {
 function scheduleSave(): void {
   window.clearTimeout(persistTimer);
   persistTimer = window.setTimeout(() => {
-    saveStateToStorage(collectCurrentState());
+    const state = collectCurrentState();
+    saveStateToStorage(state);
+    if (obsClient && !isOverlayMode) {
+      void obsClient.pushState(state);
+    }
   }, 150);
 }
 
@@ -216,13 +251,16 @@ function handleBackgroundFile(file: File): void {
   const kind = bgController.setFile(file);
   bgConfig = { ...bgConfig, type: kind, url: '' };
   bgController.applyConfig(bgConfig);
-  studioGui.setBackgroundType(kind);
+  studioGui?.setBackgroundType(kind);
   void saveBackgroundBlob({ blob: file, kind, name: file.name }).catch(() => {});
+  if (obsClient && !isOverlayMode) {
+    void obsClient.pushBackgroundFile(file, kind);
+  }
   scheduleSave();
   ui.showToast(`Loaded background ${kind}`);
 }
 
-async function applyImportedState(imported: SavedAppState): Promise<void> {
+async function applyImportedState(imported: SavedAppState, fromRemote = false): Promise<void> {
   modelConfig = { ...imported.model };
   trackingConfig = { ...imported.tracking };
   mouthConfig = { ...imported.mouth };
@@ -234,31 +272,35 @@ async function applyImportedState(imported: SavedAppState): Promise<void> {
   perfConfig = { ...imported.performance };
 
   if (imported.skinDataUrl) {
-    try {
-      currentSkin = await loadSkinFromDataUrl(imported.skinDataUrl, imported.skinLabel ?? 'Imported Skin');
-      skinDataUrl = imported.skinDataUrl;
-    } catch {
-      currentSkin = createPlaceholderSkin();
-      skinDataUrl = null;
+    if (imported.skinDataUrl !== skinDataUrl) {
+      try {
+        currentSkin = await loadSkinFromDataUrl(imported.skinDataUrl, imported.skinLabel ?? 'Saved Skin');
+        skinDataUrl = imported.skinDataUrl;
+        model.setSkin(currentSkin);
+      } catch {
+        currentSkin = createPlaceholderSkin();
+        skinDataUrl = null;
+        model.setSkin(currentSkin);
+      }
     }
-  } else {
+  } else if (skinDataUrl !== null) {
     currentSkin = createPlaceholderSkin();
     skinDataUrl = null;
+    model.setSkin(currentSkin);
   }
 
-  model.setSkin(currentSkin);
   model.updateConfig(modelConfig);
 
   if (imported.faces) {
     activeFaces = cloneFaceSet(imported.faces);
     facesCustomized = true;
-    saveFacesToStorage(activeFaces);
+    if (!fromRemote) saveFacesToStorage(activeFaces);
   } else {
     activeFaces = guessStarterFaces(currentSkin);
     facesCustomized = false;
-    clearStoredFaces();
+    if (!fromRemote) clearStoredFaces();
   }
-  faceEditor.render();
+  if (!fromRemote) faceEditor.render();
 
   lighting.clearCustomLights();
   for (const spec of customLights) {
@@ -266,20 +308,28 @@ async function applyImportedState(imported: SavedAppState): Promise<void> {
   }
   applyShadowSettings();
   applyRenderScale();
-  ui.setPerfVisible(perfConfig.showReadout);
-  syncPreviewVisibility();
+  ui.setPerfVisible(!isOverlayMode && perfConfig.showReadout);
+  if (!isOverlayMode) syncPreviewVisibility();
+
   applyCameraPreset(camera, controls, cameraConfig.preset);
   applyCameraSettings(camera, controls, cameraConfig);
+  if (isOverlayMode) controls.enabled = false;
 
   if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
-    const stored = await loadBackgroundBlob().catch(() => null);
-    if (stored) bgController.setFile(new File([stored.blob], stored.name, { type: stored.blob.type }));
+    if (fromRemote) {
+      bgController.setMediaUrl(`/api/background?v=${Date.now()}`, bgConfig.type);
+    } else {
+      const stored = await loadBackgroundBlob().catch(() => null);
+      if (stored) bgController.setFile(new File([stored.blob], stored.name, { type: stored.blob.type }));
+    }
   }
   bgController.applyConfig(bgConfig);
 
-  studioGui.syncAll(collectCurrentState());
-  updateStatusPill();
-  saveStateToStorage(collectCurrentState());
+  if (!fromRemote) {
+    studioGui?.syncAll(collectCurrentState());
+    updateStatusPill();
+    saveStateToStorage(collectCurrentState());
+  }
 }
 
 async function handleDroppedOrSelectedFile(file: File): Promise<void> {
@@ -287,6 +337,7 @@ async function handleDroppedOrSelectedFile(file: File): Promise<void> {
     try {
       const imported = parseImportedSettings(await file.text());
       await applyImportedState(imported);
+      if (obsClient && !isOverlayMode) void obsClient.pushState(collectCurrentState());
       ui.showToast('Imported settings');
     } catch (err) {
       ui.showToast(err instanceof Error ? err.message : 'Invalid settings JSON.', true);
@@ -313,8 +364,8 @@ async function handleDroppedOrSelectedFile(file: File): Promise<void> {
 
 async function refreshDevices(): Promise<void> {
   try {
-    studioGui.setCameraOptions(await listVideoDevices());
-    studioGui.setMicOptions(await listAudioDevices());
+    studioGui?.setCameraOptions(await listVideoDevices());
+    studioGui?.setMicOptions(await listAudioDevices());
   } catch {
     // Ignore permission errors before capture
   }
@@ -346,342 +397,416 @@ const faceEditor = new FaceEditorModal({
   },
 });
 
-const studioGui = createStudioGui(collectCurrentState(), {
-  onUploadClick: () => fileInput.click(),
-  onLoadUsername: async (username) => {
-    try {
-      ui.showToast(`Fetching skin for ${username.trim()}...`);
-      const parsed = await loadSkinFromUsername(username);
-      applySkin(parsed);
-    } catch (err) {
-      ui.showToast(err instanceof Error ? err.message : 'Failed to load username.', true);
-    }
-  },
-  onResetPlaceholder: () => applySkin(createPlaceholderSkin()),
-  onModelConfigChange: (next) => {
-    modelConfig = next;
-    model.updateConfig(modelConfig);
-    updateStatusPill();
-    scheduleSave();
-  },
-  onToggleWebcam: async () => {
-    if (webcam.isActive()) {
-      webcam.stop();
-      pipeline.reset();
-      armSolver.reset();
-      latestRawSample = null;
-      latestFacePose = { ...NEUTRAL_POSE };
-      latestPoseOutput = null;
-      lastBlinkLeft = false;
-      lastBlinkRight = false;
-      model.resetFacePose();
-      preview.draw(undefined, 'off');
-      syncPreviewVisibility();
-      studioGui.setWebcamButtonLabel(false);
-      trackingNote = 'Tracking off';
-      updateStatusPill();
-      return;
-    }
+const studioGui = isOverlayMode
+  ? null
+  : createStudioGui(collectCurrentState(), {
+      onUploadClick: () => fileInput.click(),
+      onLoadUsername: async (username) => {
+        try {
+          ui.showToast(`Fetching skin for ${username.trim()}...`);
+          const parsed = await loadSkinFromUsername(username);
+          applySkin(parsed);
+        } catch (err) {
+          ui.showToast(err instanceof Error ? err.message : 'Failed to load username.', true);
+        }
+      },
+      onResetPlaceholder: () => applySkin(createPlaceholderSkin()),
+      onModelConfigChange: (next) => {
+        modelConfig = next;
+        model.updateConfig(modelConfig);
+        updateStatusPill();
+        scheduleSave();
+      },
+      onToggleWebcam: async () => {
+        if (webcam.isActive()) {
+          webcam.stop();
+          pipeline.reset();
+          armSolver.reset();
+          latestRawSample = null;
+          latestFacePose = { ...NEUTRAL_POSE };
+          latestPoseOutput = null;
+          lastBlinkLeft = false;
+          lastBlinkRight = false;
+          model.resetFacePose();
+          preview.draw(undefined, 'off');
+          syncPreviewVisibility();
+          studioGui?.setWebcamButtonLabel(false);
+          trackingNote = 'Tracking off';
+          updateStatusPill();
+          return;
+        }
 
-    try {
-      trackingNote = 'Starting camera...';
-      updateStatusPill();
-      const { width, height } = parseResolution(perfConfig.cameraResolution);
-      await webcam.start(trackingConfig.cameraId, width, height, perfConfig.cameraFps);
-      await refreshDevices();
-      trackingNote = 'Loading models...';
-      updateStatusPill();
-      await Promise.all([
-        faceTracker.init(),
-        armConfig.enabled ? poseTracker.init(armConfig.poseModel) : Promise.resolve(),
-      ]);
-      pipeline.reset();
-      armSolver.reset();
-      syncPreviewVisibility();
-      studioGui.setWebcamButtonLabel(true);
-      trackingNote = 'Tracking active';
-      updateStatusPill();
-      ui.showToast('Face & pose tracking active (press C to calibrate)');
-    } catch (err) {
-      webcam.stop();
-      syncPreviewVisibility();
-      studioGui.setWebcamButtonLabel(false);
-      trackingNote = 'Tracking off';
-      updateStatusPill();
-      ui.showToast(err instanceof Error ? err.message : 'Unable to start webcam tracking.', true);
-    }
-  },
-  onCameraChange: async (deviceId) => {
-    if (!webcam.isActive()) return;
-    try {
-      await webcam.switchCamera(deviceId);
-      ui.showToast('Switched camera');
-    } catch (err) {
-      ui.showToast(err instanceof Error ? err.message : 'Failed to switch camera.', true);
-    }
-  },
-  onCalibrate: calibratePose,
-  onResetCalibration: () => {
-    pipeline.resetCalibration();
-    ui.showToast('Calibration cleared');
-  },
-  onTrackingConfigChange: (next) => {
-    trackingConfig = next;
-    syncPreviewVisibility();
-    scheduleSave();
-  },
-  onToggleMic: async () => {
-    if (mic.isActive()) {
-      mic.stop();
-      mouthTracker.reset();
-      studioGui.setMicButtonLabel(false);
-      ui.showToast('Microphone stopped');
-      return;
-    }
-    try {
-      await mic.start(mouthConfig.micId, mouthConfig.noiseSuppression);
-      await refreshDevices();
-      studioGui.setMicButtonLabel(true);
-      ui.showToast('Microphone active');
-    } catch (err) {
-      mic.stop();
-      studioGui.setMicButtonLabel(false);
-      ui.showToast(err instanceof Error ? err.message : 'Microphone access denied.', true);
-    }
-  },
-  onMouthConfigChange: (next) => {
-    mouthConfig = next;
-    void mic.reconfigure(next.micId, next.noiseSuppression).catch(() => {
-      ui.showToast('Failed to switch microphone settings.', true);
-    });
-    scheduleSave();
-  },
-  onOpenFaceEditor: () => faceEditor.open(),
-  onArmConfigChange: (next) => {
-    const modelChanged = next.poseModel !== armConfig.poseModel;
-    const enabledNow = next.enabled && !armConfig.enabled;
-    armConfig = next;
-    if (webcam.isActive() && next.enabled && (modelChanged || enabledNow)) {
-      void poseTracker.init(next.poseModel).catch((err) => {
-        ui.showToast(err instanceof Error ? err.message : 'Failed to load pose model.', true);
-      });
-    }
-    if (!next.enabled) {
-      latestPoseOutput = null;
-    }
-    scheduleSave();
-  },
-  onBgConfigChange: (next) => {
-    bgConfig = next;
-    bgController.applyConfig(bgConfig);
-    scheduleSave();
-  },
-  onUploadBgClick: () => bgFileInput.click(),
-  onLoadBgUrl: (url, kind) => {
-    if (!url.trim()) {
-      ui.showToast('Enter a media URL first', true);
-      return;
-    }
-    bgController.setMediaUrl(url, kind);
-    bgConfig = { ...bgConfig, type: kind, url };
-    bgController.applyConfig(bgConfig);
-    studioGui.setBackgroundType(kind);
-    scheduleSave();
-    ui.showToast(`Loaded background ${kind} URL`);
-  },
-  onLightingConfigChange: (next) => {
-    lightingConfig = next;
-    if (next.shadows && perfConfig.shadowQuality === 'off') {
-      perfConfig = { ...perfConfig, shadowQuality: 'medium' };
-      studioGui.syncAll(collectCurrentState());
-    }
-    applyShadowSettings();
-    scheduleSave();
-  },
-  onAddLight: () => {
-    const spec = lighting.addCustomLight();
-    customLights.push(spec);
-    scheduleSave();
-    return spec;
-  },
-  onUpdateLight: (spec) => {
-    lighting.updateCustomLight(spec);
-    const idx = customLights.findIndex((l) => l.id === spec.id);
-    if (idx >= 0) customLights[idx] = { ...spec };
-    scheduleSave();
-  },
-  onRemoveLight: (id) => {
-    lighting.removeCustomLight(id);
-    customLights = customLights.filter((l) => l.id !== id);
-    scheduleSave();
-  },
-  onCameraConfigChange: (next, presetChanged) => {
-    cameraConfig = next;
-    if (presetChanged) applyCameraPreset(camera, controls, next.preset);
-    applyCameraSettings(camera, controls, next);
-    scheduleSave();
-  },
-  onPerfConfigChange: (next) => {
-    const resChanged =
-      next.cameraResolution !== perfConfig.cameraResolution || next.cameraFps !== perfConfig.cameraFps;
-    perfConfig = next;
-    ui.setPerfVisible(next.showReadout);
-    applyRenderScale();
-    if (next.shadowQuality === 'off') {
-      lightingConfig.shadows = false;
-    } else {
-      lightingConfig.shadows = true;
-    }
-    applyShadowSettings();
-    if (resChanged && webcam.isActive()) {
-      const { width, height } = parseResolution(next.cameraResolution);
-      void webcam.reconfigure(width, height, next.cameraFps);
-    }
-    scheduleSave();
-  },
-  onFastPreset: () => {
-    modelConfig = { ...modelConfig, outerLayer: 'flat' };
-    armConfig = { ...armConfig, poseModel: 'lite' };
-    perfConfig = {
-      ...perfConfig,
-      renderScale: 0.75,
-      fpsCap: 30,
-      shadowQuality: 'low',
-      armEveryNFrames: 3,
-      cameraResolution: '320x240',
-      cameraFps: 24,
-    };
-    lightingConfig.shadows = true;
-    model.updateConfig(modelConfig);
-    applyShadowSettings();
-    applyRenderScale();
-    studioGui.syncAll(collectCurrentState());
-    if (webcam.isActive()) {
-      void webcam.reconfigure(320, 240, 24);
-      if (armConfig.enabled) void poseTracker.init('lite');
-    }
-    scheduleSave();
-    ui.showToast('Applied fast laptop preset');
-  },
-  onExportSettings: () => {
-    const blob = new Blob([serializeSettings(collectCurrentState())], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mc-vtuber-settings.json';
-    a.click();
-    URL.revokeObjectURL(url);
-    ui.showToast('Exported settings JSON');
-  },
-  onImportSettingsClick: () => settingsFileInput.click(),
-  onResetAll: () => {
-    clearStateStorage();
-    clearStoredFaces();
-    void clearBackgroundBlob().catch(() => {});
-    bgController.dispose();
-    const def = createDefaultState();
-    void applyImportedState(def).then(() => {
-      ui.showToast('Reset all settings to defaults');
-    });
-  },
-});
-
-ui.setPerfVisible(perfConfig.showReadout);
-updateStatusPill();
-void refreshDevices();
-navigator.mediaDevices?.addEventListener('devicechange', () => {
-  void refreshDevices();
-});
-
-// Restore saved custom skin & IndexedDB background media asynchronously on startup
-void (async () => {
-  if (initialSaved.skinDataUrl) {
-    try {
-      const restored = await loadSkinFromDataUrl(
-        initialSaved.skinDataUrl,
-        initialSaved.skinLabel ?? 'Saved Skin',
-      );
-      applySkin(restored, true);
-    } catch {
-      // Keep placeholder
-    }
-  }
-  if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
-    try {
-      const media = await loadBackgroundBlob();
-      if (media) {
-        bgController.setFile(new File([media.blob], media.name, { type: media.blob.type }));
+        try {
+          trackingNote = 'Starting camera...';
+          updateStatusPill();
+          const { width, height } = parseResolution(perfConfig.cameraResolution);
+          await webcam.start(trackingConfig.cameraId, width, height, perfConfig.cameraFps);
+          await refreshDevices();
+          trackingNote = 'Loading models...';
+          updateStatusPill();
+          await Promise.all([
+            faceTracker.init(),
+            armConfig.enabled ? poseTracker.init(armConfig.poseModel) : Promise.resolve(),
+          ]);
+          pipeline.reset();
+          armSolver.reset();
+          syncPreviewVisibility();
+          studioGui?.setWebcamButtonLabel(true);
+          trackingNote = 'Tracking active';
+          updateStatusPill();
+          ui.showToast('Face & pose tracking active (press C to calibrate)');
+        } catch (err) {
+          webcam.stop();
+          syncPreviewVisibility();
+          studioGui?.setWebcamButtonLabel(false);
+          trackingNote = 'Tracking off';
+          updateStatusPill();
+          ui.showToast(err instanceof Error ? err.message : 'Unable to start webcam tracking.', true);
+        }
+      },
+      onCameraChange: async (deviceId) => {
+        if (!webcam.isActive()) return;
+        try {
+          await webcam.switchCamera(deviceId);
+          ui.showToast('Switched camera');
+        } catch (err) {
+          ui.showToast(err instanceof Error ? err.message : 'Failed to switch camera.', true);
+        }
+      },
+      onCalibrate: calibratePose,
+      onResetCalibration: () => {
+        pipeline.resetCalibration();
+        ui.showToast('Calibration cleared');
+      },
+      onTrackingConfigChange: (next) => {
+        trackingConfig = next;
+        syncPreviewVisibility();
+        scheduleSave();
+      },
+      onToggleMic: async () => {
+        if (mic.isActive()) {
+          mic.stop();
+          mouthTracker.reset();
+          studioGui?.setMicButtonLabel(false);
+          ui.showToast('Microphone stopped');
+          return;
+        }
+        try {
+          await mic.start(mouthConfig.micId, mouthConfig.noiseSuppression);
+          await refreshDevices();
+          studioGui?.setMicButtonLabel(true);
+          ui.showToast('Microphone active');
+        } catch (err) {
+          mic.stop();
+          studioGui?.setMicButtonLabel(false);
+          ui.showToast(err instanceof Error ? err.message : 'Microphone access denied.', true);
+        }
+      },
+      onMouthConfigChange: (next) => {
+        mouthConfig = next;
+        void mic.reconfigure(next.micId, next.noiseSuppression).catch(() => {
+          ui.showToast('Failed to switch microphone settings.', true);
+        });
+        scheduleSave();
+      },
+      onOpenFaceEditor: () => faceEditor.open(),
+      onArmConfigChange: (next) => {
+        const modelChanged = next.poseModel !== armConfig.poseModel;
+        const enabledNow = next.enabled && !armConfig.enabled;
+        armConfig = next;
+        if (webcam.isActive() && next.enabled && (modelChanged || enabledNow)) {
+          void poseTracker.init(next.poseModel).catch((err) => {
+            ui.showToast(err instanceof Error ? err.message : 'Failed to load pose model.', true);
+          });
+        }
+        if (!next.enabled) {
+          latestPoseOutput = null;
+        }
+        scheduleSave();
+      },
+      onBgConfigChange: (next) => {
+        bgConfig = next;
         bgController.applyConfig(bgConfig);
+        scheduleSave();
+      },
+      onUploadBgClick: () => bgFileInput.click(),
+      onLoadBgUrl: (url, kind) => {
+        if (!url.trim()) {
+          ui.showToast('Enter a media URL first', true);
+          return;
+        }
+        bgController.setMediaUrl(url, kind);
+        bgConfig = { ...bgConfig, type: kind, url };
+        bgController.applyConfig(bgConfig);
+        studioGui?.setBackgroundType(kind);
+        scheduleSave();
+        ui.showToast(`Loaded background ${kind} URL`);
+      },
+      onLightingConfigChange: (next) => {
+        lightingConfig = next;
+        if (next.shadows && perfConfig.shadowQuality === 'off') {
+          perfConfig = { ...perfConfig, shadowQuality: 'medium' };
+          studioGui?.syncAll(collectCurrentState());
+        }
+        applyShadowSettings();
+        scheduleSave();
+      },
+      onAddLight: () => {
+        const spec = lighting.addCustomLight();
+        customLights.push(spec);
+        scheduleSave();
+        return spec;
+      },
+      onUpdateLight: (spec) => {
+        lighting.updateCustomLight(spec);
+        const idx = customLights.findIndex((l) => l.id === spec.id);
+        if (idx >= 0) customLights[idx] = { ...spec };
+        scheduleSave();
+      },
+      onRemoveLight: (id) => {
+        lighting.removeCustomLight(id);
+        customLights = customLights.filter((l) => l.id !== id);
+        scheduleSave();
+      },
+      onCameraConfigChange: (next, presetChanged) => {
+        cameraConfig = next;
+        if (presetChanged) applyCameraPreset(camera, controls, next.preset);
+        applyCameraSettings(camera, controls, next);
+        scheduleSave();
+      },
+      onPerfConfigChange: (next) => {
+        const resChanged =
+          next.cameraResolution !== perfConfig.cameraResolution || next.cameraFps !== perfConfig.cameraFps;
+        perfConfig = next;
+        ui.setPerfVisible(next.showReadout);
+        applyRenderScale();
+        lightingConfig.shadows = next.shadowQuality !== 'off';
+        applyShadowSettings();
+        if (resChanged && webcam.isActive()) {
+          const { width, height } = parseResolution(next.cameraResolution);
+          void webcam.reconfigure(width, height, next.cameraFps);
+        }
+        scheduleSave();
+      },
+      onFastPreset: () => {
+        modelConfig = { ...modelConfig, outerLayer: 'flat' };
+        armConfig = { ...armConfig, poseModel: 'lite' };
+        perfConfig = {
+          ...perfConfig,
+          renderScale: 0.75,
+          fpsCap: 30,
+          shadowQuality: 'low',
+          armEveryNFrames: 3,
+          cameraResolution: '320x240',
+          cameraFps: 24,
+        };
+        lightingConfig.shadows = true;
+        model.updateConfig(modelConfig);
+        applyShadowSettings();
+        applyRenderScale();
+        studioGui?.syncAll(collectCurrentState());
+        if (webcam.isActive()) {
+          void webcam.reconfigure(320, 240, 24);
+          if (armConfig.enabled) void poseTracker.init('lite');
+        }
+        scheduleSave();
+        ui.showToast('Applied fast laptop preset');
+      },
+      onExportSettings: () => {
+        const blob = new Blob([serializeSettings(collectCurrentState())], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'mc-vtuber-settings.json';
+        a.click();
+        URL.revokeObjectURL(url);
+        ui.showToast('Exported settings JSON');
+      },
+      onImportSettingsClick: () => settingsFileInput.click(),
+      onResetAll: () => {
+        clearStateStorage();
+        clearStoredFaces();
+        void clearBackgroundBlob().catch(() => {});
+        if (obsClient) void obsClient.clearServerBackground();
+        bgController.dispose();
+        const def = createDefaultState();
+        void applyImportedState(def).then(() => {
+          if (obsClient) void obsClient.pushState(collectCurrentState());
+          ui.showToast('Reset all settings to defaults');
+        });
+      },
+      onCopyOverlayUrl: (url) => {
+        void navigator.clipboard?.writeText(url).then(
+          () => ui.showToast('Copied overlay URL'),
+          () => ui.showToast(`Overlay URL: ${url}`),
+        );
+      },
+    });
+
+if (isOverlayMode) {
+  ui.setUiHidden(true);
+  controls.enabled = false;
+  obsClient = new ObsClient('overlay', {
+    onRemoteState: (state) => {
+      void applyImportedState(state, true);
+    },
+    onRemotePose: (msg: ObsPoseMessage) => {
+      remoteFacePose = msg.face;
+      remoteLeftUpper.fromArray(msg.arms.leftUpperQuat);
+      remoteLeftFore.fromArray(msg.arms.leftForeQuat);
+      remoteRightUpper.fromArray(msg.arms.rightUpperQuat);
+      remoteRightFore.fromArray(msg.arms.rightForeQuat);
+      remoteArmPose = {
+        leftUpperQuat: remoteLeftUpper,
+        leftForeQuat: remoteLeftFore,
+        rightUpperQuat: remoteRightUpper,
+        rightForeQuat: remoteRightFore,
+        idleBreathY: msg.arms.idleBreathY,
+        idleBreathPitch: msg.arms.idleBreathPitch,
+        talkBobY: msg.arms.talkBobY,
+        talkBobPitch: msg.arms.talkBobPitch,
+        leftTracked: msg.arms.leftTracked,
+        rightTracked: msg.arms.rightTracked,
+      };
+      remoteFaceGrid = msg.faceGrid;
+      remoteShowFaceOverlay = msg.showFaceOverlay;
+      if (msg.camPos && msg.camTarget) {
+        camera.position.set(...msg.camPos);
+        controls.target.set(...msg.camTarget);
+        controls.update();
       }
-    } catch {
-      // Ignore IDB failure
+    },
+    onBackgroundUpdated: (version, kind) => {
+      bgConfig = { ...bgConfig, type: kind };
+      bgController.setMediaUrl(`/api/background?v=${version}`, kind);
+      bgController.applyConfig(bgConfig);
+    },
+    onBackgroundCleared: () => {
+      bgController.dispose();
+      bgController.applyConfig(bgConfig);
+    },
+  });
+  obsClient.connect();
+  void ObsClient.fetchServerState().then((remote) => {
+    if (remote) void applyImportedState(remote, true);
+  });
+} else {
+  ui.setPerfVisible(perfConfig.showReadout);
+  updateStatusPill();
+  void refreshDevices();
+  navigator.mediaDevices?.addEventListener('devicechange', () => {
+    void refreshDevices();
+  });
+
+  // Probe local OBS server; hide OBS section on static/hosted builds
+  void ObsClient.probeServer().then((available) => {
+    if (!available) return;
+    const overlayUrl = `${window.location.origin}/overlay`;
+    studioGui?.showObsSection(overlayUrl);
+    obsClient = new ObsClient('control', {
+      onOverlayCount: (count) => {
+        connectedOverlays = count;
+        studioGui?.setOverlayCount(count);
+        if (count > 0) void obsClient?.pushState(collectCurrentState());
+      },
+    });
+    obsClient.connect();
+    void obsClient.pushState(collectCurrentState());
+  });
+
+  // Restore saved custom skin & IndexedDB background media asynchronously on startup
+  void (async () => {
+    if (initialSaved.skinDataUrl) {
+      try {
+        const restored = await loadSkinFromDataUrl(
+          initialSaved.skinDataUrl,
+          initialSaved.skinLabel ?? 'Saved Skin',
+        );
+        applySkin(restored, true);
+      } catch {
+        // Keep placeholder
+      }
     }
-  }
-})();
-
-fileInput.addEventListener('change', () => {
-  const file = fileInput.files?.[0];
-  if (file) void handleDroppedOrSelectedFile(file);
-  fileInput.value = '';
-});
-
-bgFileInput.addEventListener('change', () => {
-  const file = bgFileInput.files?.[0];
-  if (file) handleBackgroundFile(file);
-  bgFileInput.value = '';
-});
-
-settingsFileInput.addEventListener('change', () => {
-  const file = settingsFileInput.files?.[0];
-  if (file) void handleDroppedOrSelectedFile(file);
-  settingsFileInput.value = '';
-});
-
-let dragDepth = 0;
-window.addEventListener('dragenter', (e) => {
-  e.preventDefault();
-  dragDepth++;
-  ui.setDropVisible(true);
-});
-window.addEventListener('dragover', (e) => {
-  e.preventDefault();
-});
-window.addEventListener('dragleave', () => {
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) ui.setDropVisible(false);
-});
-window.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dragDepth = 0;
-  ui.setDropVisible(false);
-  const file = e.dataTransfer?.files?.[0];
-  if (file) void handleDroppedOrSelectedFile(file);
-});
-
-let uiHidden = false;
-window.addEventListener('keydown', (e) => {
-  const target = e.target;
-  if (
-    target instanceof HTMLTextAreaElement ||
-    (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'search' || target.type === 'number'))
-  ) {
-    return;
-  }
-  const key = e.key.toLowerCase();
-  if (key === 'h') {
-    uiHidden = !uiHidden;
-    ui.setUiHidden(uiHidden);
-    if (uiHidden) {
-      studioGui.gui.hide();
-      ui.showToast('UI hidden — press H to show');
-    } else {
-      studioGui.gui.show();
-      ui.hideToast();
+    if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
+      try {
+        const media = await loadBackgroundBlob();
+        if (media) {
+          const file = new File([media.blob], media.name, { type: media.blob.type });
+          bgController.setFile(file);
+          bgController.applyConfig(bgConfig);
+          const client = obsClient as ObsClient | null;
+          if (client) void client.pushBackgroundFile(file, media.kind);
+        }
+      } catch {
+        // Ignore IDB failure
+      }
     }
-  } else if (key === 'c') {
-    calibratePose();
-  }
-});
+  })();
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files?.[0];
+    if (file) void handleDroppedOrSelectedFile(file);
+    fileInput.value = '';
+  });
+
+  bgFileInput.addEventListener('change', () => {
+    const file = bgFileInput.files?.[0];
+    if (file) handleBackgroundFile(file);
+    bgFileInput.value = '';
+  });
+
+  settingsFileInput.addEventListener('change', () => {
+    const file = settingsFileInput.files?.[0];
+    if (file) void handleDroppedOrSelectedFile(file);
+    settingsFileInput.value = '';
+  });
+
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    ui.setDropVisible(true);
+  });
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) ui.setDropVisible(false);
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    ui.setDropVisible(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) void handleDroppedOrSelectedFile(file);
+  });
+
+  let uiHidden = false;
+  window.addEventListener('keydown', (e) => {
+    const target = e.target;
+    if (
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'search' || target.type === 'number'))
+    ) {
+      return;
+    }
+    const key = e.key.toLowerCase();
+    if (key === 'h') {
+      uiHidden = !uiHidden;
+      ui.setUiHidden(uiHidden);
+      if (uiHidden) {
+        studioGui?.gui.hide();
+        ui.showToast('UI hidden — press H to show');
+      } else {
+        studioGui?.gui.show();
+        ui.hideToast();
+      }
+    } else if (key === 'c') {
+      calibratePose();
+    }
+  });
+}
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -703,6 +828,15 @@ function animate(now = performance.now()): void {
   const tStart = performance.now();
   const dt = Math.max(1e-3, Math.min(0.1, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
+
+  if (isOverlayMode) {
+    model.applyRigPose(remoteFacePose, remoteArmPose);
+    if (remoteFaceGrid) {
+      model.setFace8x8(remoteFaceGrid, remoteShowFaceOverlay);
+    }
+    renderer.render(scene, camera);
+    return;
+  }
 
   let faceMs = 0;
   let poseMs = 0;
@@ -790,6 +924,29 @@ function animate(now = performance.now()): void {
     lastBlinkLeft ||
     lastBlinkRight;
   model.setFace8x8(composedFace, showOverlay);
+
+  if (obsClient && connectedOverlays > 0) {
+    obsClient.sendPose({
+      type: 'pose',
+      face: latestFacePose,
+      arms: {
+        leftUpperQuat: [armOutput.leftUpperQuat.x, armOutput.leftUpperQuat.y, armOutput.leftUpperQuat.z, armOutput.leftUpperQuat.w],
+        leftForeQuat: [armOutput.leftForeQuat.x, armOutput.leftForeQuat.y, armOutput.leftForeQuat.z, armOutput.leftForeQuat.w],
+        rightUpperQuat: [armOutput.rightUpperQuat.x, armOutput.rightUpperQuat.y, armOutput.rightUpperQuat.z, armOutput.rightUpperQuat.w],
+        rightForeQuat: [armOutput.rightForeQuat.x, armOutput.rightForeQuat.y, armOutput.rightForeQuat.z, armOutput.rightForeQuat.w],
+        idleBreathY: armOutput.idleBreathY,
+        idleBreathPitch: armOutput.idleBreathPitch,
+        talkBobY: armOutput.talkBobY,
+        talkBobPitch: armOutput.talkBobPitch,
+        leftTracked: armOutput.leftTracked,
+        rightTracked: armOutput.rightTracked,
+      },
+      faceGrid: composedFace,
+      showFaceOverlay: showOverlay,
+      camPos: [camera.position.x, camera.position.y, camera.position.z],
+      camTarget: [controls.target.x, controls.target.y, controls.target.z],
+    });
+  }
 
   const tr0 = performance.now();
   controls.update();

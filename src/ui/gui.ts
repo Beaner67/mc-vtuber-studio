@@ -38,6 +38,7 @@ export interface GuiCallbacks {
   onExportSettings: () => void;
   onImportSettingsClick: () => void;
   onResetAll: () => void;
+  onCopyOverlayUrl: (url: string) => void;
 }
 
 export function createStudioGui(
@@ -72,6 +73,9 @@ export function createStudioGui(
     exportSettings: () => callbacks.onExportSettings(),
     importSettings: () => callbacks.onImportSettingsClick(),
     resetAll: () => callbacks.onResetAll(),
+    overlayUrl: `${window.location.origin}/overlay`,
+    copyOverlayUrl: () => callbacks.onCopyOverlayUrl(state.overlayUrl),
+    overlayCountText: '0 connected',
     ...initial.model,
     ...initial.tracking,
     ...initial.mouth,
@@ -381,6 +385,13 @@ export function createStudioGui(
   saveFolder.add(state, 'resetAll').name('Reset All Settings');
   saveFolder.close();
 
+  // Phase 7: OBS Local Server Overlay (hidden automatically on hosted builds without server)
+  const obsFolder = gui.addFolder('OBS Overlay');
+  const overlayUrlCtrl = obsFolder.add(state, 'overlayUrl').name('Overlay URL').disable();
+  obsFolder.add(state, 'copyOverlayUrl').name('Copy Overlay URL');
+  const overlayCountCtrl = obsFolder.add(state, 'overlayCountText').name('Overlays').disable();
+  obsFolder.hide();
+
   const buildDeviceMap = (devices: { deviceId: string; label: string }[]) => {
     const opts: Record<string, string> = { Default: '' };
     for (const d of devices) {
@@ -411,6 +422,15 @@ export function createStudioGui(
     setBackgroundType(nextType: BackgroundType) {
       state.type = nextType;
       bgTypeCtrl.updateDisplay();
+    },
+    showObsSection(url: string) {
+      state.overlayUrl = url;
+      overlayUrlCtrl.updateDisplay();
+      obsFolder.show();
+    },
+    setOverlayCount(count: number) {
+      state.overlayCountText = `${count} connected`;
+      overlayCountCtrl.updateDisplay();
     },
     syncAll(saved: SavedAppState) {
       while (customLightFolders.length > 0) {

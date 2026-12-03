@@ -4,4 +4,16 @@ export default defineConfig({
   build: {
     target: 'esnext',
   },
+  server: {
+    proxy: {
+      '/api': 'http://127.0.0.1:8417',
+      '/ws': {
+        target: 'ws://127.0.0.1:8417',
+        ws: true,
+      },
+    },
+  },
+  preview: {
+    proxy: {},
+  },
 });
