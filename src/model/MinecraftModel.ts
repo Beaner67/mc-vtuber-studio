@@ -8,6 +8,7 @@ import {
   buildInnerVoxelGeometry,
   buildOuterFlatGeometry,
   buildOuterVoxelGeometry,
+  mergeVoxelGeometries,
   PIXEL_UNIT,
 } from './voxelBuilder';
 
@@ -313,48 +314,35 @@ export class MinecraftModel {
   private createPartGroup(innerBox: PartUVBox, outerBox: PartUVBox | null): THREE.Group {
     const group = new THREE.Group();
     const innerGeo = buildInnerVoxelGeometry(this.skin, innerBox, this.config.voxelSize);
-    const innerMesh = new THREE.Mesh(innerGeo, this.getInnerMat());
-    group.add(innerMesh);
 
-    if (outerBox && !this.skin.isLegacy64x32) {
-      if (this.config.outerLayer === '3d') {
-        const outerGeo = buildOuterVoxelGeometry(
-          this.skin,
-          outerBox,
-          this.config.voxelSize,
-          this.config.outerDepth,
-        );
-        if (outerGeo.getAttribute('position').count > 0) {
-          group.add(new THREE.Mesh(outerGeo, this.getInnerMat()));
-        } else {
-          outerGeo.dispose();
-        }
-      } else {
-        const outerGeo = buildOuterFlatGeometry(outerBox, 64, this.config.outerDepth);
-        const flatMesh = new THREE.Mesh(outerGeo, this.getFlatMat());
-        flatMesh.userData.isFlatOuter = true;
-        group.add(flatMesh);
+    const hasOuter =
+      outerBox && (!this.skin.isLegacy64x32 || (innerBox.u === 0 && innerBox.v === 0));
+
+    if (hasOuter && this.config.outerLayer === '3d') {
+      const outerGeo = buildOuterVoxelGeometry(
+        this.skin,
+        outerBox,
+        this.config.voxelSize,
+        this.config.outerDepth,
+      );
+      if (outerGeo.getAttribute('position').count > 0) {
+        const merged = mergeVoxelGeometries([innerGeo, outerGeo]);
+        innerGeo.dispose();
+        outerGeo.dispose();
+        group.add(new THREE.Mesh(merged, this.getInnerMat()));
+        return group;
       }
-    } else if (outerBox && this.skin.isLegacy64x32 && innerBox.u === 0 && innerBox.v === 0) {
-      // Legacy 64x32 skins DO have a Hat layer at (32, 0)
-      if (this.config.outerLayer === '3d') {
-        const hatGeo = buildOuterVoxelGeometry(
-          this.skin,
-          outerBox,
-          this.config.voxelSize,
-          this.config.outerDepth,
-        );
-        if (hatGeo.getAttribute('position').count > 0) {
-          group.add(new THREE.Mesh(hatGeo, this.getInnerMat()));
-        } else {
-          hatGeo.dispose();
-        }
-      } else {
-        const hatGeo = buildOuterFlatGeometry(outerBox, 32, this.config.outerDepth);
-        const flatMesh = new THREE.Mesh(hatGeo, this.getFlatMat());
-        flatMesh.userData.isFlatOuter = true;
-        group.add(flatMesh);
-      }
+      outerGeo.dispose();
+    }
+
+    group.add(new THREE.Mesh(innerGeo, this.getInnerMat()));
+
+    if (hasOuter && this.config.outerLayer === 'flat') {
+      const texHeightCanonical = this.skin.isLegacy64x32 ? 32 : 64;
+      const outerGeo = buildOuterFlatGeometry(outerBox, texHeightCanonical, this.config.outerDepth);
+      const flatMesh = new THREE.Mesh(outerGeo, this.getFlatMat());
+      flatMesh.userData.isFlatOuter = true;
+      group.add(flatMesh);
     }
 
     return group;

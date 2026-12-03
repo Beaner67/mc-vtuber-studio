@@ -19,11 +19,10 @@ import {
 } from './tracking/math';
 import { listVideoDevices, WebcamManager } from './tracking/webcam';
 import { PreviewOverlay } from './tracking/previewOverlay';
-import { FaceTracker } from './tracking/faceTracker';
+import type { WorkerTrackerClient } from './tracking/workerTracker';
 import { listAudioDevices, MicManager } from './audio/mic';
 import { MouthTracker, type MouthConfig } from './tracking/mouth';
-import { ArmPoseSolver, type ArmPoseConfig, type ArmRigOutput } from './tracking/poseMath';
-import { PoseTracker, type PoseDetectionOutput } from './tracking/poseTracker';
+import { ArmPoseSolver, type ArmPoseConfig, type ArmRigOutput, type PoseLandmarkPoint } from './tracking/poseMath';
 import { BackgroundController, type BackgroundConfig } from './scene/background';
 import { SceneLighting, type CustomLightSpec, type LightingConfig } from './scene/lighting';
 import { applyCameraPreset, applyCameraSettings, type CameraConfig } from './scene/camera';
@@ -134,8 +133,7 @@ model.setShadowsEnabled(lightingConfig.shadows);
 scene.add(model.root);
 applyShadowSettings();
 
-const faceTracker = new FaceTracker();
-const poseTracker = new PoseTracker();
+let workerTracker: WorkerTrackerClient | null = null;
 const pipeline = new TrackingPipeline();
 const mic = new MicManager();
 const mouthTracker = new MouthTracker();
@@ -144,7 +142,8 @@ const perfMonitor = new PerfMonitor();
 
 let latestRawSample: RawFaceSample | null = null;
 let latestFacePose: ProcessedFacePose = { ...NEUTRAL_POSE };
-let latestPoseOutput: PoseDetectionOutput | null = null;
+let latestPoseLandmarks: PoseLandmarkPoint[] | undefined;
+let latestPoseWorldLandmarks: PoseLandmarkPoint[] | undefined;
 let lastBlinkLeft = false;
 let lastBlinkRight = false;
 let trackingNote = 'Tracking off';
@@ -420,11 +419,13 @@ const studioGui = isOverlayMode
       onToggleWebcam: async () => {
         if (webcam.isActive()) {
           webcam.stop();
+          workerTracker?.resetState();
           pipeline.reset();
           armSolver.reset();
           latestRawSample = null;
           latestFacePose = { ...NEUTRAL_POSE };
-          latestPoseOutput = null;
+          latestPoseLandmarks = undefined;
+          latestPoseWorldLandmarks = undefined;
           lastBlinkLeft = false;
           lastBlinkRight = false;
           model.resetFacePose();
@@ -442,20 +443,28 @@ const studioGui = isOverlayMode
           const { width, height } = parseResolution(perfConfig.cameraResolution);
           await webcam.start(trackingConfig.cameraId, width, height, perfConfig.cameraFps);
           await refreshDevices();
-          trackingNote = 'Loading models...';
+          trackingNote = 'Loading models (worker)...';
           updateStatusPill();
-          await Promise.all([
-            faceTracker.init(),
-            armConfig.enabled ? poseTracker.init(armConfig.poseModel) : Promise.resolve(),
-          ]);
+          if (!workerTracker) {
+            const { WorkerTrackerClient } = await import('./tracking/workerTracker');
+            workerTracker = new WorkerTrackerClient();
+          }
+          // Initialize sequentially so MediaPipe's global ModuleFactory loader does not race
+          const connections = await workerTracker.initFace();
+          if (armConfig.enabled) {
+            await workerTracker.initPose(armConfig.poseModel);
+          }
+          preview.setConnections(connections);
+          workerTracker.resetState();
           pipeline.reset();
           armSolver.reset();
           syncPreviewVisibility();
           studioGui?.setWebcamButtonLabel(true);
           trackingNote = 'Tracking active';
           updateStatusPill();
-          ui.showToast('Face & pose tracking active (press C to calibrate)');
+          ui.showToast('Face & pose tracking active in worker (press C to calibrate)');
         } catch (err) {
+          console.error('Webcam tracking init failed:', err);
           webcam.stop();
           syncPreviewVisibility();
           studioGui?.setWebcamButtonLabel(false);
@@ -515,12 +524,13 @@ const studioGui = isOverlayMode
         const enabledNow = next.enabled && !armConfig.enabled;
         armConfig = next;
         if (webcam.isActive() && next.enabled && (modelChanged || enabledNow)) {
-          void poseTracker.init(next.poseModel).catch((err) => {
+          void workerTracker?.initPose(next.poseModel).catch((err) => {
             ui.showToast(err instanceof Error ? err.message : 'Failed to load pose model.', true);
           });
         }
         if (!next.enabled) {
-          latestPoseOutput = null;
+          latestPoseLandmarks = undefined;
+          latestPoseWorldLandmarks = undefined;
         }
         scheduleSave();
       },
@@ -607,7 +617,7 @@ const studioGui = isOverlayMode
         studioGui?.syncAll(collectCurrentState());
         if (webcam.isActive()) {
           void webcam.reconfigure(320, 240, 24);
-          if (armConfig.enabled) void poseTracker.init('lite');
+          if (armConfig.enabled) void workerTracker?.initPose('lite');
         }
         scheduleSave();
         ui.showToast('Applied fast laptop preset');
@@ -842,39 +852,39 @@ function animate(now = performance.now()): void {
   let poseMs = 0;
   let faceAvail = false;
 
-  if (webcam.isActive()) {
-    const tf0 = performance.now();
-    const faceOut = faceTracker.detect(webcamVideo, now);
-    faceMs = performance.now() - tf0;
+  if (webcam.isActive() && workerTracker) {
+    camFrameCounter++;
+    const runPose = armConfig.enabled && camFrameCounter % Math.max(1, perfConfig.armEveryNFrames) === 0;
+    workerTracker.pump(webcamVideo, now, runPose);
 
-    if (faceOut) {
-      camFrameCounter++;
-      if (armConfig.enabled && camFrameCounter % Math.max(1, perfConfig.armEveryNFrames) === 0) {
-        const tp0 = performance.now();
-        const poseOut = poseTracker.detect(webcamVideo, now);
-        poseMs = performance.now() - tp0;
-        if (poseOut) latestPoseOutput = poseOut;
-      }
+    const res = workerTracker.consumeResult();
+    if (res) {
+      faceMs = res.faceMs;
+      poseMs = res.poseMs;
+      if (res.poseLandmarks !== undefined) latestPoseLandmarks = res.poseLandmarks;
+      if (res.poseWorldLandmarks !== undefined) latestPoseWorldLandmarks = res.poseWorldLandmarks;
 
-      latestRawSample = faceOut.sample;
-      preview.draw(faceOut.landmarks, trackingConfig.previewOverlay, latestPoseOutput?.landmarks);
+      if (res.faceSample) {
+        latestRawSample = res.faceSample;
+        preview.draw(res.faceLandmarks, trackingConfig.previewOverlay, latestPoseLandmarks);
 
-      const { pose, status } = pipeline.step(faceOut.sample, dt, trackingConfig);
-      latestFacePose = pose;
-      lastBlinkLeft = pose.blinkLeft;
-      lastBlinkRight = pose.blinkRight;
+        const { pose, status } = pipeline.step(res.faceSample, dt, trackingConfig);
+        latestFacePose = pose;
+        lastBlinkLeft = pose.blinkLeft;
+        lastBlinkRight = pose.blinkRight;
 
-      if (status !== lastFaceStatus) {
-        lastFaceStatus = status;
-        if (status === 'held') {
-          trackingNote = 'Face lost — holding';
-          updateStatusPill();
-        } else if (status === 'recentering') {
-          trackingNote = 'Face lost — re-centring';
-          updateStatusPill();
-        } else if (status === 'ok') {
-          trackingNote = 'Tracking active';
-          updateStatusPill();
+        if (status !== lastFaceStatus) {
+          lastFaceStatus = status;
+          if (status === 'held') {
+            trackingNote = 'Face lost — holding';
+            updateStatusPill();
+          } else if (status === 'recentering') {
+            trackingNote = 'Face lost — re-centring';
+            updateStatusPill();
+          } else if (status === 'ok') {
+            trackingNote = 'Tracking active';
+            updateStatusPill();
+          }
         }
       }
     }
@@ -901,8 +911,8 @@ function animate(now = performance.now()): void {
   );
 
   const armOutput = armSolver.step(
-    armConfig.enabled && webcam.isActive() ? latestPoseOutput?.worldLandmarks : undefined,
-    armConfig.enabled && webcam.isActive() ? latestPoseOutput?.landmarks : undefined,
+    armConfig.enabled && webcam.isActive() ? latestPoseWorldLandmarks : undefined,
+    armConfig.enabled && webcam.isActive() ? latestPoseLandmarks : undefined,
     dt,
     trackingConfig.mirror,
     mouthRes.mouthState === 'normal' ? 0 : mouthRes.level,

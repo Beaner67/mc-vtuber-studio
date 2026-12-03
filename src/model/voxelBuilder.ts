@@ -9,7 +9,7 @@ import {
 } from './skinMapping';
 
 export const PIXEL_UNIT = 1 / 16; // 1 Minecraft pixel = 1/16 world units (2 units tall)
-const MAX_VOXEL_RES = 4; // Cap voxel subdivision at 256x256 equivalent for instant rebuilds
+const MAX_VOXEL_RES = 4; // Cap voxel subdivision at 256x256 equivalent
 
 interface QuadBuildBuffers {
   positions: number[];
@@ -30,7 +30,6 @@ function pushQuad(
   rgba: RGBAColor,
 ): void {
   const base = buf.positions.length / 3;
-  // Convert PNG sRGB byte color into linear vertex color for Three.js shader pipeline
   srgbScratch.setRGB(rgba.r / 255, rgba.g / 255, rgba.b / 255, THREE.SRGBColorSpace);
 
   buf.positions.push(...p0, ...p1, ...p2, ...p3);
@@ -135,6 +134,60 @@ function finalizeGeometry(buf: QuadBuildBuffers): THREE.BufferGeometry {
   return geo;
 }
 
+export function mergeVoxelGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (const g of geos) {
+    const pos = g.getAttribute('position');
+    const idx = g.getIndex();
+    if (!pos || pos.count === 0) continue;
+    totalVerts += pos.count;
+    totalIdx += idx ? idx.count : pos.count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const colors = new Float32Array(totalVerts * 3);
+  const indices = new Uint32Array(totalIdx);
+
+  let vOffset = 0;
+  let iOffset = 0;
+
+  for (const g of geos) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const norm = g.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    const col = g.getAttribute('color') as THREE.BufferAttribute | undefined;
+    const idx = g.getIndex();
+    if (!pos || pos.count === 0) continue;
+
+    positions.set(pos.array as Float32Array, vOffset * 3);
+    if (norm) normals.set(norm.array as Float32Array, vOffset * 3);
+    if (col) colors.set(col.array as Float32Array, vOffset * 3);
+
+    if (idx) {
+      const arr = idx.array;
+      for (let i = 0; i < arr.length; i++) {
+        indices[iOffset + i] = arr[i] + vOffset;
+      }
+      iOffset += arr.length;
+    } else {
+      for (let i = 0; i < pos.count; i++) {
+        indices[iOffset + i] = vOffset + i;
+      }
+      iOffset += pos.count;
+    }
+    vOffset += pos.count;
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  out.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  out.setIndex(new THREE.BufferAttribute(indices, 1));
+  out.computeBoundingSphere();
+  return out;
+}
+
 function getResolution(skin: ParsedSkin): { res: number; sampleScale: number } {
   const res = Math.min(MAX_VOXEL_RES, skin.hdScale);
   return { res, sampleScale: skin.hdScale / res };
@@ -152,8 +205,11 @@ function sampleBoxFace(
 ): RGBAColor {
   const [px, py] = getSkinPixelCoord(box, face, ix, iy, iz, res);
   const c = sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
-  // Base Minecraft layers render alpha=0 pixels as solid black
   return c.a < 16 ? { r: 16, g: 16, b: 16, a: 255 } : c;
+}
+
+function sameRGB(a: RGBAColor, b: RGBAColor): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b;
 }
 
 export function buildInnerVoxelGeometry(
@@ -173,6 +229,96 @@ export function buildInnerVoxelGeometry(
 
   const buf: QuadBuildBuffers = { positions: [], normals: [], colors: [], indices: [] };
 
+  // When voxelSize == 1.0, merge adjacent same-color coplanar face runs per row!
+  if (fullGrid) {
+    const hw = gridW * 0.5 * step;
+    const hh = gridH * 0.5 * step;
+    const hd = gridD * 0.5 * step;
+
+    // Front (+Z) & Back (-Z)
+    for (const face of ['front', 'back'] as const) {
+      const iz = face === 'front' ? gridD - 1 : 0;
+      const z = face === 'front' ? hd : -hd;
+      const n: [number, number, number] = face === 'front' ? [0, 0, 1] : [0, 0, -1];
+      for (let iy = 0; iy < gridH; iy++) {
+        const y0 = iy * step - hh;
+        const y1 = y0 + step;
+        let ix = 0;
+        while (ix < gridW) {
+          const c = sampleBoxFace(skin, box, face, ix, iy, iz, res, sampleScale);
+          let end = ix + 1;
+          while (end < gridW && sameRGB(c, sampleBoxFace(skin, box, face, end, iy, iz, res, sampleScale))) {
+            end++;
+          }
+          const x0 = ix * step - hw;
+          const x1 = end * step - hw;
+          if (face === 'front') {
+            pushQuad(buf, [x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z], n, c);
+          } else {
+            pushQuad(buf, [x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z], n, c);
+          }
+          ix = end;
+        }
+      }
+    }
+
+    // Left (+X) & Right (-X)
+    for (const face of ['left', 'right'] as const) {
+      const ix = face === 'left' ? gridW - 1 : 0;
+      const x = face === 'left' ? hw : -hw;
+      const n: [number, number, number] = face === 'left' ? [1, 0, 0] : [-1, 0, 0];
+      for (let iy = 0; iy < gridH; iy++) {
+        const y0 = iy * step - hh;
+        const y1 = y0 + step;
+        let iz = 0;
+        while (iz < gridD) {
+          const c = sampleBoxFace(skin, box, face, ix, iy, iz, res, sampleScale);
+          let end = iz + 1;
+          while (end < gridD && sameRGB(c, sampleBoxFace(skin, box, face, ix, iy, end, res, sampleScale))) {
+            end++;
+          }
+          const z0 = iz * step - hd;
+          const z1 = end * step - hd;
+          if (face === 'left') {
+            pushQuad(buf, [x, y0, z1], [x, y0, z0], [x, y1, z0], [x, y1, z1], n, c);
+          } else {
+            pushQuad(buf, [x, y0, z0], [x, y0, z1], [x, y1, z1], [x, y1, z0], n, c);
+          }
+          iz = end;
+        }
+      }
+    }
+
+    // Top (+Y) & Bottom (-Y)
+    for (const face of ['top', 'bottom'] as const) {
+      const iy = face === 'top' ? gridH - 1 : 0;
+      const y = face === 'top' ? hh : -hh;
+      const n: [number, number, number] = face === 'top' ? [0, 1, 0] : [0, -1, 0];
+      for (let iz = 0; iz < gridD; iz++) {
+        const z0 = iz * step - hd;
+        const z1 = z0 + step;
+        let ix = 0;
+        while (ix < gridW) {
+          const c = sampleBoxFace(skin, box, face, ix, iy, iz, res, sampleScale);
+          let end = ix + 1;
+          while (end < gridW && sameRGB(c, sampleBoxFace(skin, box, face, end, iy, iz, res, sampleScale))) {
+            end++;
+          }
+          const x0 = ix * step - hw;
+          const x1 = end * step - hw;
+          if (face === 'top') {
+            pushQuad(buf, [x0, y, z1], [x1, y, z1], [x1, y, z0], [x0, y, z0], n, c);
+          } else {
+            pushQuad(buf, [x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1], n, c);
+          }
+          ix = end;
+        }
+      }
+    }
+
+    return finalizeGeometry(buf);
+  }
+
   for (let iy = 0; iy < gridH; iy++) {
     const cy = (iy - gridH * 0.5 + 0.5) * step;
     for (let iz = 0; iz < gridD; iz++) {
@@ -188,8 +334,6 @@ export function buildInnerVoxelGeometry(
         if (!isFront && !isBack && !isLeft && !isRight && !isTop && !isBottom) continue;
 
         const cx = (ix - gridW * 0.5 + 0.5) * step;
-
-        // Primary surface color (for internal faces when voxelSize < 1)
         const fallbackColor = sampleBoxFace(
           skin,
           box,
@@ -201,30 +345,12 @@ export function buildInnerVoxelGeometry(
           sampleScale,
         );
 
-        if (isFront || !fullGrid) {
-          const c = isFront ? sampleBoxFace(skin, box, 'front', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'front', cx, cy, cz, half, half, half, c);
-        }
-        if (isBack || !fullGrid) {
-          const c = isBack ? sampleBoxFace(skin, box, 'back', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'back', cx, cy, cz, half, half, half, c);
-        }
-        if (isLeft || !fullGrid) {
-          const c = isLeft ? sampleBoxFace(skin, box, 'left', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'left', cx, cy, cz, half, half, half, c);
-        }
-        if (isRight || !fullGrid) {
-          const c = isRight ? sampleBoxFace(skin, box, 'right', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'right', cx, cy, cz, half, half, half, c);
-        }
-        if (isTop || !fullGrid) {
-          const c = isTop ? sampleBoxFace(skin, box, 'top', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'top', cx, cy, cz, half, half, half, c);
-        }
-        if (isBottom || !fullGrid) {
-          const c = isBottom ? sampleBoxFace(skin, box, 'bottom', ix, iy, iz, res, sampleScale) : fallbackColor;
-          pushFaceQuad(buf, 'bottom', cx, cy, cz, half, half, half, c);
-        }
+        pushFaceQuad(buf, 'front', cx, cy, cz, half, half, half, isFront ? sampleBoxFace(skin, box, 'front', ix, iy, iz, res, sampleScale) : fallbackColor);
+        pushFaceQuad(buf, 'back', cx, cy, cz, half, half, half, isBack ? sampleBoxFace(skin, box, 'back', ix, iy, iz, res, sampleScale) : fallbackColor);
+        pushFaceQuad(buf, 'left', cx, cy, cz, half, half, half, isLeft ? sampleBoxFace(skin, box, 'left', ix, iy, iz, res, sampleScale) : fallbackColor);
+        pushFaceQuad(buf, 'right', cx, cy, cz, half, half, half, isRight ? sampleBoxFace(skin, box, 'right', ix, iy, iz, res, sampleScale) : fallbackColor);
+        pushFaceQuad(buf, 'top', cx, cy, cz, half, half, half, isTop ? sampleBoxFace(skin, box, 'top', ix, iy, iz, res, sampleScale) : fallbackColor);
+        pushFaceQuad(buf, 'bottom', cx, cy, cz, half, half, half, isBottom ? sampleBoxFace(skin, box, 'bottom', ix, iy, iz, res, sampleScale) : fallbackColor);
       }
     }
   }
@@ -250,87 +376,173 @@ export function buildOuterVoxelGeometry(
   const tangentHalf = 0.5 * step * voxelSize;
   const depthThickness = Math.max(0.05, outerDepth) * PIXEL_UNIT;
   const halfThick = 0.5 * depthThickness;
-  // Tiny gap avoids z-fighting against inner layer
   const surfaceLift = 0.015 * PIXEL_UNIT + halfThick;
+  const fullGrid = voxelSize >= 0.999;
 
   const buf: QuadBuildBuffers = { positions: [], normals: [], colors: [], indices: [] };
 
-  const emitVoxel = (
-    cx: number,
-    cy: number,
-    cz: number,
-    hx: number,
-    hy: number,
-    hz: number,
-    c: RGBAColor,
+  const emitOuterFace = (
+    uLen: number,
+    vLen: number,
+    sampleCell: (u: number, v: number) => RGBAColor,
+    outDir: FaceDir,
+    inDir: FaceDir,
+    uNegDir: FaceDir,
+    uPosDir: FaceDir,
+    vNegDir: FaceDir,
+    vPosDir: FaceDir,
+    getCenterAndHalf: (u: number, v: number) => {
+      cx: number; cy: number; cz: number; hx: number; hy: number; hz: number;
+    },
   ) => {
-    for (const f of ALL_FACES) {
-      pushFaceQuad(buf, f, cx, cy, cz, hx, hy, hz, c);
+    const grid: (RGBAColor | null)[] = new Array(uLen * vLen);
+    for (let v = 0; v < vLen; v++) {
+      for (let u = 0; u < uLen; u++) {
+        const c = sampleCell(u, v);
+        grid[v * uLen + u] = c.a >= 128 ? c : null;
+      }
+    }
+
+    for (let v = 0; v < vLen; v++) {
+      for (let u = 0; u < uLen; u++) {
+        const c = grid[v * uLen + u];
+        if (!c) continue;
+        const { cx, cy, cz, hx, hy, hz } = getCenterAndHalf(u, v);
+
+        if (!fullGrid) {
+          for (const f of ALL_FACES) {
+            pushFaceQuad(buf, f, cx, cy, cz, hx, hy, hz, c);
+          }
+          continue;
+        }
+
+        // Skip inward face pressed against solid body, and cull side walls shared with opaque neighbors
+        pushFaceQuad(buf, outDir, cx, cy, cz, hx, hy, hz, c);
+        if (u === 0 || !grid[v * uLen + (u - 1)]) pushFaceQuad(buf, uNegDir, cx, cy, cz, hx, hy, hz, c);
+        if (u === uLen - 1 || !grid[v * uLen + (u + 1)]) pushFaceQuad(buf, uPosDir, cx, cy, cz, hx, hy, hz, c);
+        if (v === 0 || !grid[(v - 1) * uLen + u]) pushFaceQuad(buf, vNegDir, cx, cy, cz, hx, hy, hz, c);
+        if (v === vLen - 1 || !grid[(v + 1) * uLen + u]) pushFaceQuad(buf, vPosDir, cx, cy, cz, hx, hy, hz, c);
+        void inDir;
+      }
     }
   };
 
-  // Front & Back
-  for (let iy = 0; iy < gridH; iy++) {
-    const cy = (iy - gridH * 0.5 + 0.5) * step;
-    for (let ix = 0; ix < gridW; ix++) {
-      const cx = (ix - gridW * 0.5 + 0.5) * step;
+  // Front (+Z)
+  emitOuterFace(
+    gridW,
+    gridH,
+    (ix, iy) => {
+      const [px, py] = getSkinPixelCoord(box, 'front', ix, iy, gridD - 1, res);
+      return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+    },
+    'front', 'back', 'right', 'left', 'bottom', 'top',
+    (ix, iy) => ({
+      cx: (ix - gridW * 0.5 + 0.5) * step,
+      cy: (iy - gridH * 0.5 + 0.5) * step,
+      cz: gridD * 0.5 * step + surfaceLift,
+      hx: tangentHalf,
+      hy: tangentHalf,
+      hz: halfThick,
+    }),
+  );
 
-      const [fpx, fpy] = getSkinPixelCoord(box, 'front', ix, iy, gridD - 1, res);
-      const fc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, fpx, fpy, sampleScale);
-      if (fc.a >= 128) {
-        emitVoxel(cx, cy, gridD * 0.5 * step + surfaceLift, tangentHalf, tangentHalf, halfThick, fc);
-      }
+  // Back (-Z)
+  emitOuterFace(
+    gridW,
+    gridH,
+    (ix, iy) => {
+      const [px, py] = getSkinPixelCoord(box, 'back', ix, iy, 0, res);
+      return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+    },
+    'back', 'front', 'right', 'left', 'bottom', 'top',
+    (ix, iy) => ({
+      cx: (ix - gridW * 0.5 + 0.5) * step,
+      cy: (iy - gridH * 0.5 + 0.5) * step,
+      cz: -gridD * 0.5 * step - surfaceLift,
+      hx: tangentHalf,
+      hy: tangentHalf,
+      hz: halfThick,
+    }),
+  );
 
-      const [bpx, bpy] = getSkinPixelCoord(box, 'back', ix, iy, 0, res);
-      const bc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, bpx, bpy, sampleScale);
-      if (bc.a >= 128) {
-        emitVoxel(cx, cy, -gridD * 0.5 * step - surfaceLift, tangentHalf, tangentHalf, halfThick, bc);
-      }
-    }
+  // Left (+X)
+  emitOuterFace(
+    gridD,
+    gridH,
+    (iz, iy) => {
+      const [px, py] = getSkinPixelCoord(box, 'left', gridW - 1, iy, iz, res);
+      return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+    },
+    'left', 'right', 'back', 'front', 'bottom', 'top',
+    (iz, iy) => ({
+      cx: gridW * 0.5 * step + surfaceLift,
+      cy: (iy - gridH * 0.5 + 0.5) * step,
+      cz: (iz - gridD * 0.5 + 0.5) * step,
+      hx: halfThick,
+      hy: tangentHalf,
+      hz: tangentHalf,
+    }),
+  );
+
+  // Right (-X)
+  emitOuterFace(
+    gridD,
+    gridH,
+    (iz, iy) => {
+      const [px, py] = getSkinPixelCoord(box, 'right', 0, iy, iz, res);
+      return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+    },
+    'right', 'left', 'back', 'front', 'bottom', 'top',
+    (iz, iy) => ({
+      cx: -gridW * 0.5 * step - surfaceLift,
+      cy: (iy - gridH * 0.5 + 0.5) * step,
+      cz: (iz - gridD * 0.5 + 0.5) * step,
+      hx: halfThick,
+      hy: tangentHalf,
+      hz: tangentHalf,
+    }),
+  );
+
+  // Top (+Y)
+  if (box.hasTopCap !== false) {
+    emitOuterFace(
+      gridW,
+      gridD,
+      (ix, iz) => {
+        const [px, py] = getSkinPixelCoord(box, 'top', ix, gridH - 1, iz, res);
+        return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+      },
+      'top', 'bottom', 'right', 'left', 'back', 'front',
+      (ix, iz) => ({
+        cx: (ix - gridW * 0.5 + 0.5) * step,
+        cy: gridH * 0.5 * step + surfaceLift,
+        cz: (iz - gridD * 0.5 + 0.5) * step,
+        hx: tangentHalf,
+        hy: halfThick,
+        hz: tangentHalf,
+      }),
+    );
   }
 
-  // Left & Right
-  for (let iy = 0; iy < gridH; iy++) {
-    const cy = (iy - gridH * 0.5 + 0.5) * step;
-    for (let iz = 0; iz < gridD; iz++) {
-      const cz = (iz - gridD * 0.5 + 0.5) * step;
-
-      const [lpx, lpy] = getSkinPixelCoord(box, 'left', gridW - 1, iy, iz, res);
-      const lc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, lpx, lpy, sampleScale);
-      if (lc.a >= 128) {
-        emitVoxel(gridW * 0.5 * step + surfaceLift, cy, cz, halfThick, tangentHalf, tangentHalf, lc);
-      }
-
-      const [rpx, rpy] = getSkinPixelCoord(box, 'right', 0, iy, iz, res);
-      const rc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, rpx, rpy, sampleScale);
-      if (rc.a >= 128) {
-        emitVoxel(-gridW * 0.5 * step - surfaceLift, cy, cz, halfThick, tangentHalf, tangentHalf, rc);
-      }
-    }
-  }
-
-  // Top & Bottom (skip internal elbow cut faces)
-  for (let iz = 0; iz < gridD; iz++) {
-    const cz = (iz - gridD * 0.5 + 0.5) * step;
-    for (let ix = 0; ix < gridW; ix++) {
-      const cx = (ix - gridW * 0.5 + 0.5) * step;
-
-      if (box.hasTopCap !== false) {
-        const [tpx, tpy] = getSkinPixelCoord(box, 'top', ix, gridH - 1, iz, res);
-        const tc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, tpx, tpy, sampleScale);
-        if (tc.a >= 128) {
-          emitVoxel(cx, gridH * 0.5 * step + surfaceLift, cz, tangentHalf, halfThick, tangentHalf, tc);
-        }
-      }
-
-      if (box.hasBottomCap !== false) {
-        const [dpx, dpy] = getSkinPixelCoord(box, 'bottom', ix, 0, iz, res);
-        const dc = sampleSkinRGBA(skin.pixels, skin.width, skin.height, dpx, dpy, sampleScale);
-        if (dc.a >= 128) {
-          emitVoxel(cx, -gridH * 0.5 * step - surfaceLift, cz, tangentHalf, halfThick, tangentHalf, dc);
-        }
-      }
-    }
+  // Bottom (-Y)
+  if (box.hasBottomCap !== false) {
+    emitOuterFace(
+      gridW,
+      gridD,
+      (ix, iz) => {
+        const [px, py] = getSkinPixelCoord(box, 'bottom', ix, 0, iz, res);
+        return sampleSkinRGBA(skin.pixels, skin.width, skin.height, px, py, sampleScale);
+      },
+      'bottom', 'top', 'right', 'left', 'back', 'front',
+      (ix, iz) => ({
+        cx: (ix - gridW * 0.5 + 0.5) * step,
+        cy: -gridH * 0.5 * step - surfaceLift,
+        cz: (iz - gridD * 0.5 + 0.5) * step,
+        hx: tangentHalf,
+        hy: halfThick,
+        hz: tangentHalf,
+      }),
+    );
   }
 
   return finalizeGeometry(buf);
@@ -356,12 +568,12 @@ export function buildOuterFlatGeometry(
 
   const { u, v, w, d } = box;
   const faces: [number, number, number, number][] = [
-    [u + d + w, v + d + rowStart, d, rowCount],          // +X (left)
-    [u, v + d + rowStart, d, rowCount],                  // -X (right)
-    [u + d, v, w, box.hasTopCap === false ? 0 : d],      // +Y (top)
-    [u + d + w, v, w, box.hasBottomCap === false ? 0 : d], // -Y (bottom)
-    [u + d, v + d + rowStart, w, rowCount],              // +Z (front)
-    [u + d + w + d, v + d + rowStart, w, rowCount],      // -Z (back)
+    [u + d + w, v + d + rowStart, d, rowCount],
+    [u, v + d + rowStart, d, rowCount],
+    [u + d, v, w, box.hasTopCap === false ? 0 : d],
+    [u + d + w, v, w, box.hasBottomCap === false ? 0 : d],
+    [u + d, v + d + rowStart, w, rowCount],
+    [u + d + w + d, v + d + rowStart, w, rowCount],
   ];
 
   const uvAttr = geo.getAttribute('uv') as THREE.BufferAttribute;
@@ -371,7 +583,6 @@ export function buildOuterFlatGeometry(
     const [fx, fy, fw, fh] = faces[i];
     const base = i * 4;
     if (fh === 0) {
-      // Collapse unused internal elbow cap UVs to transparent pixel (0,0)
       uvAttr.setXY(base + 0, 0, 1);
       uvAttr.setXY(base + 1, 0, 1);
       uvAttr.setXY(base + 2, 0, 1);
