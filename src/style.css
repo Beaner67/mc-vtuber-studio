@@ -16,7 +16,29 @@ body {
   background: #131923;
 }
 
+html.transparent-bg,
+html.transparent-bg body {
+  background: transparent !important;
+}
+
+.bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bg-media {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
 #scene {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;

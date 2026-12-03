@@ -67,6 +67,7 @@ export class MinecraftModel {
   private faceOverlay: THREE.InstancedMesh;
   private lastFaceGrid: FaceGrid | null = null;
   private headCenterGroup = new THREE.Group();
+  private shadowsEnabled = true;
 
   constructor(skin: ParsedSkin, config: ModelConfig) {
     this.skin = skin;
@@ -295,6 +296,20 @@ export class MinecraftModel {
     this.leftForearmPivot.rotation.x = bendRad;
   }
 
+  setShadowsEnabled(enabled: boolean): void {
+    this.shadowsEnabled = enabled;
+    this.root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      if (obj === this.faceOverlay) {
+        obj.castShadow = false;
+        obj.receiveShadow = enabled;
+      } else {
+        obj.castShadow = enabled;
+        obj.receiveShadow = enabled;
+      }
+    });
+  }
+
   private createPartGroup(innerBox: PartUVBox, outerBox: PartUVBox | null): THREE.Group {
     const group = new THREE.Group();
     const innerGeo = buildInnerVoxelGeometry(this.skin, innerBox, this.config.voxelSize);
@@ -421,6 +436,7 @@ export class MinecraftModel {
     leftLeg.position.set(2 * PIXEL_UNIT, 6 * PIXEL_UNIT, 0);
     this.legsGroup.add(rightLeg, leftLeg);
     this.root.add(this.legsGroup);
+    this.setShadowsEnabled(this.shadowsEnabled);
   }
 
   dispose(): void {

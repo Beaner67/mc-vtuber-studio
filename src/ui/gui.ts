@@ -3,6 +3,9 @@ import type { ArmMode, ModelConfig, OuterLayerMode, ShadingMode } from '../model
 import type { PreviewOverlayMode, PreviewSize, TrackingConfig } from '../tracking/math';
 import type { MouthConfig, MouthSource } from '../tracking/mouth';
 import type { ArmPoseConfig, PoseModelComplexity } from '../tracking/poseMath';
+import type { BackgroundConfig, BackgroundFit, BackgroundType } from '../scene/background';
+import type { CustomLightSpec, LightingConfig } from '../scene/lighting';
+import type { CameraConfig, CameraPreset } from '../scene/camera';
 import type { CameraDeviceOption } from '../tracking/webcam';
 import type { AudioDeviceOption } from '../audio/mic';
 
@@ -20,6 +23,14 @@ export interface GuiCallbacks {
   onMouthConfigChange: (config: MouthConfig) => void;
   onOpenFaceEditor: () => void;
   onArmConfigChange: (config: ArmPoseConfig) => void;
+  onBgConfigChange: (config: BackgroundConfig) => void;
+  onUploadBgClick: () => void;
+  onLoadBgUrl: (url: string, kind: 'image' | 'video') => void;
+  onLightingConfigChange: (config: LightingConfig) => void;
+  onAddLight: () => CustomLightSpec;
+  onUpdateLight: (spec: CustomLightSpec) => void;
+  onRemoveLight: (id: string) => void;
+  onCameraConfigChange: (config: CameraConfig, presetChanged: boolean) => void;
 }
 
 export function createStudioGui(
@@ -27,6 +38,9 @@ export function createStudioGui(
   initialTracking: TrackingConfig,
   initialMouth: MouthConfig,
   initialArms: ArmPoseConfig,
+  initialBg: BackgroundConfig,
+  initialLighting: LightingConfig,
+  initialCamera: CameraConfig,
   callbacks: GuiCallbacks,
 ) {
   const gui = new GUI({ title: 'Minecraft VTuber', width: 290 });
@@ -46,10 +60,20 @@ export function createStudioGui(
       void callbacks.onToggleMic();
     },
     openFaceEditor: () => callbacks.onOpenFaceEditor(),
+    uploadBg: () => callbacks.onUploadBgClick(),
+    loadBgImageUrl: () => callbacks.onLoadBgUrl(state.url, 'image'),
+    loadBgVideoUrl: () => callbacks.onLoadBgUrl(state.url, 'video'),
+    addLight: () => {
+      const spec = callbacks.onAddLight();
+      addCustomLightFolder(spec);
+    },
     ...initialModel,
     ...initialTracking,
     ...initialMouth,
     ...initialArms,
+    ...initialBg,
+    ...initialLighting,
+    ...initialCamera,
   };
 
   const emitModel = () => {
@@ -111,6 +135,48 @@ export function createStudioGui(
       talkingBob: state.talkingBob,
       restingElbowDeg: state.restingElbowDeg,
     });
+  };
+
+  const emitBg = () => {
+    callbacks.onBgConfigChange({
+      type: state.type as BackgroundType,
+      color: state.color,
+      greenColor: state.greenColor,
+      url: state.url,
+      fit: state.fit as BackgroundFit,
+      blurPx: state.blurPx,
+      darken: state.darken,
+    });
+  };
+
+  const emitLighting = () => {
+    callbacks.onLightingConfigChange({
+      exposure: state.exposure,
+      ambientIntensity: state.ambientIntensity,
+      ambientColor: state.ambientColor,
+      hemiIntensity: state.hemiIntensity,
+      skyColor: state.skyColor,
+      groundColor: state.groundColor,
+      keyIntensity: state.keyIntensity,
+      keyColor: state.keyColor,
+      fillIntensity: state.fillIntensity,
+      fillColor: state.fillColor,
+      rimIntensity: state.rimIntensity,
+      rimColor: state.rimColor,
+      shadows: state.shadows,
+      floorShadow: state.floorShadow,
+    });
+  };
+
+  const emitCamera = (presetChanged = false) => {
+    callbacks.onCameraConfigChange(
+      {
+        preset: state.preset as CameraPreset,
+        fov: state.fov,
+        lockCamera: state.lockCamera,
+      },
+      presetChanged,
+    );
   };
 
   // Phase 1: Skin & Model
@@ -198,12 +264,76 @@ export function createStudioGui(
   armsFolder.add(state, 'armSmoothing', 0, 0.95, 0.05).name('Arm Smoothing').onChange(emitArms);
   armsFolder.add(state, 'visibilityThreshold', 0, 0.9, 0.05).name('Visibility Thresh').onChange(emitArms);
   armsFolder.add(state, 'handTwist', 0, 1.5, 0.05).name('Hand Twist').onChange(emitArms);
+  armsFolder.close();
 
   const idleFolder = gui.addFolder('Idle Animation');
   idleFolder.add(state, 'breathing', 0, 1, 0.05).name('Breathing').onChange(emitArms);
   idleFolder.add(state, 'armSway', 0, 1, 0.05).name('Arm Sway').onChange(emitArms);
   idleFolder.add(state, 'talkingBob', 0, 1, 0.05).name('Talking Bob').onChange(emitArms);
   idleFolder.add(state, 'restingElbowDeg', 0, 60, 1).name('Resting Elbow (°)').onChange(emitArms);
+  idleFolder.close();
+
+  // Phase 5: Background, Lighting & Camera
+  const bgFolder = gui.addFolder('Background');
+  const bgTypeCtrl = bgFolder
+    .add(state, 'type', ['color', 'green', 'transparent', 'image', 'video'])
+    .name('Type')
+    .onChange(emitBg);
+  bgFolder.addColor(state, 'color').name('Colour').onChange(emitBg);
+  bgFolder.addColor(state, 'greenColor').name('Green Screen').onChange(emitBg);
+  bgFolder.add(state, 'uploadBg').name('Upload Image/Video');
+  bgFolder.add(state, 'url').name('Media URL');
+  bgFolder.add(state, 'loadBgImageUrl').name('Load Image URL');
+  bgFolder.add(state, 'loadBgVideoUrl').name('Load Video URL');
+  bgFolder.add(state, 'fit', ['cover', 'contain', 'stretch', 'tile']).name('Fit Mode').onChange(emitBg);
+  bgFolder.add(state, 'blurPx', 0, 24, 1).name('Blur (px)').onChange(emitBg);
+  bgFolder.add(state, 'darken', 0, 0.9, 0.05).name('Darken').onChange(emitBg);
+  bgFolder.close();
+
+  const lightFolder = gui.addFolder('Lighting & Shadows');
+  lightFolder.add(state, 'exposure', 0.3, 2.5, 0.05).name('Exposure').onChange(emitLighting);
+  lightFolder.add(state, 'ambientIntensity', 0, 2, 0.05).name('Ambient').onChange(emitLighting);
+  lightFolder.addColor(state, 'ambientColor').name('Ambient Colour').onChange(emitLighting);
+  lightFolder.add(state, 'hemiIntensity', 0, 2, 0.05).name('Hemi Intensity').onChange(emitLighting);
+  lightFolder.addColor(state, 'skyColor').name('Sky Colour').onChange(emitLighting);
+  lightFolder.addColor(state, 'groundColor').name('Ground Colour').onChange(emitLighting);
+  lightFolder.add(state, 'keyIntensity', 0, 3, 0.05).name('Key Light').onChange(emitLighting);
+  lightFolder.addColor(state, 'keyColor').name('Key Colour').onChange(emitLighting);
+  lightFolder.add(state, 'fillIntensity', 0, 2, 0.05).name('Fill Light').onChange(emitLighting);
+  lightFolder.addColor(state, 'fillColor').name('Fill Colour').onChange(emitLighting);
+  lightFolder.add(state, 'rimIntensity', 0, 2, 0.05).name('Rim Light').onChange(emitLighting);
+  lightFolder.addColor(state, 'rimColor').name('Rim Colour').onChange(emitLighting);
+  lightFolder.add(state, 'shadows').name('Shadows').onChange(emitLighting);
+  lightFolder.add(state, 'addLight').name('Add Custom Light');
+  lightFolder.close();
+
+  function addCustomLightFolder(spec: CustomLightSpec) {
+    const f = lightFolder.addFolder(spec.id);
+    const lState = {
+      ...spec,
+      remove: () => {
+        callbacks.onRemoveLight(spec.id);
+        f.destroy();
+      },
+    };
+    const update = () => callbacks.onUpdateLight({ ...lState });
+    f.addColor(lState, 'color').name('Colour').onChange(update);
+    f.add(lState, 'intensity', 0, 5, 0.1).name('Intensity').onChange(update);
+    f.add(lState, 'x', -5, 5, 0.1).name('X').onChange(update);
+    f.add(lState, 'y', -2, 6, 0.1).name('Y').onChange(update);
+    f.add(lState, 'z', -5, 5, 0.1).name('Z').onChange(update);
+    f.add(lState, 'remove').name('Remove Light');
+  }
+
+  const camFolder = gui.addFolder('Camera');
+  camFolder
+    .add(state, 'preset', ['head', 'upper', 'full'])
+    .name('Preset')
+    .onChange(() => emitCamera(true));
+  camFolder.add(state, 'fov', 20, 75, 1).name('Field of View').onChange(() => emitCamera(false));
+  camFolder.add(state, 'lockCamera').name('Lock Camera').onChange(() => emitCamera(false));
+  camFolder.add(state, 'floorShadow').name('Floor Shadow').onChange(emitLighting);
+  camFolder.close();
 
   const buildDeviceMap = (devices: { deviceId: string; label: string }[]) => {
     const opts: Record<string, string> = { Default: '' };
@@ -231,6 +361,10 @@ export function createStudioGui(
     setMicOptions(devices: AudioDeviceOption[]) {
       micCtrl = micCtrl.options(buildDeviceMap(devices));
       micCtrl.updateDisplay();
+    },
+    setBackgroundType(nextType: BackgroundType) {
+      state.type = nextType;
+      bgTypeCtrl.updateDisplay();
     },
   };
 }

@@ -6,6 +6,7 @@
     <title>Minecraft VTuber</title>
   </head>
   <body>
+    <div id="bg-layer" class="bg-layer" aria-hidden="true"></div>
     <canvas id="scene" aria-label="3D Minecraft avatar viewport"></canvas>
     <div id="status-pill" class="status-pill" role="status">Placeholder (classic)</div>
 
@@ -29,6 +30,7 @@
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <div id="drop-overlay" class="drop-overlay" hidden>Drop a Minecraft skin PNG</div>
     <input id="skin-file-input" type="file" accept="image/png,image/*" hidden />
+    <input id="bg-file-input" type="file" accept="image/*,video/*" hidden />
 
     <dialog id="face-editor-dialog" class="face-dialog" closedby="any" aria-labelledby="face-editor-title">
       <div class="face-dialog-head">
