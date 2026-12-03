@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Minecraft VTuber</title>
+  </head>
+  <body>
+    <canvas id="scene" aria-label="3D Minecraft avatar viewport"></canvas>
+    <div id="status-pill" class="status-pill" role="status">Placeholder (classic)</div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div id="drop-overlay" class="drop-overlay" hidden>Drop a Minecraft skin PNG</div>
+    <input id="skin-file-input" type="file" accept="image/png,image/*" hidden />
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
