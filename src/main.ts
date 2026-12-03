@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   createPlaceholderSkin,
+  loadDefaultSkin,
   loadSkinFromDataUrl,
   loadSkinFromFile,
   loadSkinFromUsername,
@@ -191,7 +192,7 @@ function collectCurrentState(): SavedAppState {
     customLights: customLights.map((l) => ({ ...l })),
     camera: { ...cameraConfig },
     performance: { ...perfConfig },
-    faces: cloneFaceSet(activeFaces),
+    faces: facesCustomized ? cloneFaceSet(activeFaces) : null,
     skinDataUrl,
     skinLabel: currentSkin.label,
   };
@@ -287,9 +288,9 @@ function syncPreviewVisibility(): void {
   ui.setPreviewVisible(webcam.isActive() && trackingConfig.previewSize !== 'hidden');
 }
 
-function applySkin(next: ParsedSkin, preserveFaces = false): void {
+function applySkin(next: ParsedSkin, preserveFaces = false, isDefault = false, silent = false): void {
   currentSkin = next;
-  skinDataUrl = skinToDataUrl(next);
+  skinDataUrl = isDefault ? null : skinToDataUrl(next);
   model.setSkin(next);
   modelType = 'minecraft';
   model.root.visible = true;
@@ -298,12 +299,14 @@ function applySkin(next: ParsedSkin, preserveFaces = false): void {
   if (!preserveFaces) {
     activeFaces = guessStarterFaces(next);
     facesCustomized = false;
-    saveFacesToStorage(activeFaces);
+    clearStoredFaces();
     faceEditor.render();
   }
   updateStatusPill();
-  scheduleSave();
-  ui.showToast(`Loaded ${next.label} (${model.isSlimEffective() ? 'slim' : 'classic'})`);
+  if (!silent) {
+    scheduleSave();
+    ui.showToast(`Loaded ${next.label} (${model.isSlimEffective() ? 'slim' : 'classic'})`);
+  }
 }
 
 function handleBackgroundFile(file: File): void {
@@ -346,7 +349,11 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
       }
     }
   } else if (skinDataUrl !== null) {
-    currentSkin = createPlaceholderSkin();
+    try {
+      currentSkin = await loadDefaultSkin();
+    } catch {
+      currentSkin = createPlaceholderSkin();
+    }
     skinDataUrl = null;
     model.setSkin(currentSkin);
   }
@@ -479,7 +486,9 @@ const studioGui = isOverlayMode
           ui.showToast(err instanceof Error ? err.message : 'Failed to load username.', true);
         }
       },
-      onResetPlaceholder: () => applySkin(createPlaceholderSkin()),
+      onResetPlaceholder: () => {
+        void loadDefaultSkin().then((skin) => applySkin(skin, false, true)).catch(() => applySkin(createPlaceholderSkin(), false, true));
+      },
       onModelConfigChange: (next) => {
         modelConfig = next;
         model.updateConfig(modelConfig);
@@ -776,7 +785,11 @@ if (isOverlayMode) {
   });
   obsClient.connect();
   void ObsClient.fetchServerState().then((remote) => {
-    if (remote) void applyImportedState(remote, true);
+    if (remote) {
+      void applyImportedState(remote, true);
+    } else {
+      void loadDefaultSkin().then((skin) => applySkin(skin, false, true, true)).catch(() => {});
+    }
   });
 } else {
   ui.setPerfVisible(perfConfig.showReadout);
@@ -802,7 +815,7 @@ if (isOverlayMode) {
     void obsClient.pushState(collectCurrentState());
   });
 
-  // Restore saved custom skin & IndexedDB background media asynchronously on startup
+  // Restore saved custom skin (or load built-in default PNG skin) & IndexedDB background media on startup
   void (async () => {
     if (initialSaved.skinDataUrl) {
       try {
@@ -810,9 +823,19 @@ if (isOverlayMode) {
           initialSaved.skinDataUrl,
           initialSaved.skinLabel ?? 'Saved Skin',
         );
-        applySkin(restored, true);
+        applySkin(restored, true, false, true);
       } catch {
-        // Keep placeholder
+        try {
+          applySkin(await loadDefaultSkin(), Boolean(initialSaved.faces), true, true);
+        } catch {
+          // Keep procedural fallback
+        }
+      }
+    } else {
+      try {
+        applySkin(await loadDefaultSkin(), Boolean(initialSaved.faces), true, true);
+      } catch {
+        // Keep procedural fallback
       }
     }
     if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {

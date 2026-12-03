@@ -222,7 +222,7 @@ export function createStudioGui(
   skinFolder.add(state, 'username').name('Username');
   skinFolder.add(state, 'loadUsername').name('Load Username');
   skinFolder.add(state, 'armMode', ['auto', 'classic', 'slim']).name('Arm Model').onChange(emitModel);
-  skinFolder.add(state, 'resetPlaceholder').name('Placeholder Skin');
+  skinFolder.add(state, 'resetPlaceholder').name('Default Skin');
 
   const modelFolder = gui.addFolder('Model');
   modelFolder.add(state, 'outerLayer', ['3d', 'flat']).name('Outer Layer').onChange(emitModel);

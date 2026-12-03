@@ -1,3 +1,5 @@
+import defaultSkinUrl from '../assets/default-skin.png';
+
 export interface ParsedSkin {
   canvas: HTMLCanvasElement;
   pixels: Uint8ClampedArray;
@@ -209,6 +211,11 @@ async function fetchImageCanvas(url: string): Promise<HTMLCanvasElement> {
     el.src = url;
   });
   return imageToCanvas(img);
+}
+
+export async function loadDefaultSkin(): Promise<ParsedSkin> {
+  const canvas = await fetchImageCanvas(defaultSkinUrl);
+  return skinFromCanvas(canvas, 'Default');
 }
 
 export async function loadSkinFromDataUrl(dataUrl: string, label: string): Promise<ParsedSkin> {

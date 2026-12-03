@@ -55,14 +55,14 @@ export function guessStarterFaces(skin: ParsedSkin): FaceSet {
   const talking = [...normal];
   const loud = [...normal];
 
-  // Estimate dominant skin tone from center nose/cheek region (x=3..4, y=2..5)
-  const skinSample = normal[3 * 8 + 3];
+  // Estimate skin tone from nose/cheek bridge (avoids hair bangs on row y=2..3)
+  const skinSample = normal[4 * 8 + 3];
   const lashColor = darkenHex(skinSample, 0.65);
 
-  // Detect eye rows in y=2..5 by looking for contrast against skinSample on left/right eye columns
+  // Detect eye rows in y=3..5 by looking for contrast against skinSample on left/right eye columns
   const eyeCols = [1, 2, 5, 6];
   const eyeRows: number[] = [];
-  for (let y = 2; y <= 5; y++) {
+  for (let y = 3; y <= 5; y++) {
     let diffSum = 0;
     for (const x of eyeCols) {
       diffSum += colorDist(normal[y * 8 + x], skinSample);
