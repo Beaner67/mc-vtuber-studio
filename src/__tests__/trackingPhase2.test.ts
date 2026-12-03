@@ -16,6 +16,7 @@ function sample(overrides: Partial<RawFaceSample> = {}): RawFaceSample {
     leanZ: 0,
     blinkLeft: 0,
     blinkRight: 0,
+    jawOpen: 0,
     hasFace: true,
     ...overrides,
   };

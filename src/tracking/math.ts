@@ -7,6 +7,7 @@ export interface RawFaceSample {
   leanZ: number;
   blinkLeft: number;
   blinkRight: number;
+  jawOpen: number;
   hasFace: boolean;
 }
 
@@ -42,7 +43,7 @@ export const DEFAULT_TRACKING_CONFIG: TrackingConfig = {
   bodyFollow: 0.35,
   leanAmount: 0.5,
   blinkThreshold: 0.45,
-  allowWinks: false,
+  allowWinks: true,
   recenterOnLost: true,
   recenterDelaySec: 2.5,
 };

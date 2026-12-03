@@ -9,6 +9,18 @@
     <canvas id="scene" aria-label="3D Minecraft avatar viewport"></canvas>
     <div id="status-pill" class="status-pill" role="status">Placeholder (classic)</div>
 
+    <div id="mouth-meter" class="mouth-meter" aria-label="Mouth activity meter">
+      <div class="mouth-meter-head">
+        <span id="mouth-state-label">normal</span>
+        <span id="mouth-source-label">off</span>
+      </div>
+      <div class="mouth-meter-track">
+        <div id="mouth-meter-fill" class="mouth-meter-fill"></div>
+        <div id="mouth-mark-talk" class="mouth-mark mouth-mark-talk"></div>
+        <div id="mouth-mark-loud" class="mouth-mark mouth-mark-loud"></div>
+      </div>
+    </div>
+
     <div id="preview-wrap" class="preview-wrap" data-size="medium" hidden>
       <video id="webcam-video" autoplay muted playsinline></video>
       <canvas id="preview-overlay"></canvas>
@@ -17,6 +29,28 @@
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <div id="drop-overlay" class="drop-overlay" hidden>Drop a Minecraft skin PNG</div>
     <input id="skin-file-input" type="file" accept="image/png,image/*" hidden />
+
+    <dialog id="face-editor-dialog" class="face-dialog" closedby="any" aria-labelledby="face-editor-title">
+      <div class="face-dialog-head">
+        <h2 id="face-editor-title">8×8 Face Editor</h2>
+        <button id="face-editor-close" type="button" aria-label="Close face editor">✕</button>
+      </div>
+      <div id="face-tabs" class="face-tabs" role="tablist"></div>
+      <div class="face-editor-body">
+        <div id="face-grid" class="face-grid" role="grid" aria-label="8 by 8 face pixels"></div>
+        <div class="face-tools">
+          <label class="face-tool-row" for="face-color-picker">
+            <span>Color</span>
+            <input id="face-color-picker" type="color" />
+          </label>
+          <button id="face-eyedropper" type="button">Eyedropper</button>
+          <div id="face-palette" class="face-palette"></div>
+          <button id="face-copy-normal" type="button">Copy Normal</button>
+          <button id="face-guess-skin" type="button">Guess From Skin</button>
+        </div>
+      </div>
+    </dialog>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

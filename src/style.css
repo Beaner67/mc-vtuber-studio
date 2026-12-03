@@ -36,6 +36,65 @@ body {
   z-index: 10;
 }
 
+.mouth-meter {
+  position: fixed;
+  top: 48px;
+  left: 12px;
+  width: 220px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: #cbd5e1;
+  font-size: 11px;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.mouth-meter-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.mouth-meter-track {
+  position: relative;
+  height: 7px;
+  border-radius: 4px;
+  background: rgba(51, 65, 85, 0.85);
+  overflow: hidden;
+}
+
+.mouth-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: #2dd4bf;
+  transition: background-color 0.08s linear;
+}
+
+.mouth-meter-fill[data-state='talking'] {
+  background: #38bdf8;
+}
+
+.mouth-meter-fill[data-state='loud'] {
+  background: #f59e0b;
+}
+
+.mouth-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #f8fafc;
+  opacity: 0.7;
+}
+
+.mouth-mark-loud {
+  background: #fbbf24;
+}
+
 .preview-wrap {
   position: fixed;
   bottom: 12px;
@@ -110,9 +169,112 @@ body {
   pointer-events: none;
 }
 
+.face-dialog {
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 12px;
+  background: #0f172a;
+  color: #f1f5f9;
+  padding: 16px;
+  width: min(440px, 92vw);
+}
+
+.face-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+}
+
+.face-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.face-dialog-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.face-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.face-tabs button,
+.face-tools button,
+.face-dialog-head button {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: #1e293b;
+  color: #f1f5f9;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.face-tabs button.active,
+.face-tools button.active {
+  background: #14b8a6;
+  color: #042f2e;
+  border-color: #14b8a6;
+  font-weight: 600;
+}
+
+.face-editor-body {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.face-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 28px);
+  grid-template-rows: repeat(8, 28px);
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  user-select: none;
+  touch-action: none;
+}
+
+.face-cell {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.35);
+  cursor: crosshair;
+}
+
+.face-tools {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.face-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.face-palette {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.palette-swatch {
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+}
+
 .drop-overlay[hidden],
 .toast[hidden],
 .status-pill[hidden],
+.mouth-meter[hidden],
 .preview-wrap[hidden] {
   display: none;
 }

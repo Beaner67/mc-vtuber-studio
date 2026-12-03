@@ -1,5 +1,13 @@
+import type { FaceExpressionState } from '../tracking/mouth';
+
 export class UiOverlay {
   private statusEl = document.getElementById('status-pill') as HTMLElement;
+  private mouthMeterEl = document.getElementById('mouth-meter') as HTMLElement;
+  private mouthStateEl = document.getElementById('mouth-state-label') as HTMLElement;
+  private mouthSourceEl = document.getElementById('mouth-source-label') as HTMLElement;
+  private mouthFillEl = document.getElementById('mouth-meter-fill') as HTMLElement;
+  private mouthTalkMark = document.getElementById('mouth-mark-talk') as HTMLElement;
+  private mouthLoudMark = document.getElementById('mouth-mark-loud') as HTMLElement;
   private previewEl = document.getElementById('preview-wrap') as HTMLElement;
   private toastEl = document.getElementById('toast') as HTMLElement;
   private dropEl = document.getElementById('drop-overlay') as HTMLElement;
@@ -9,6 +17,21 @@ export class UiOverlay {
 
   setStatus(text: string): void {
     this.statusEl.textContent = text;
+  }
+
+  updateMouthMeter(
+    level: number,
+    talkingThreshold: number,
+    loudThreshold: number,
+    displayState: FaceExpressionState,
+    sourceLabel: string,
+  ): void {
+    this.mouthStateEl.textContent = displayState === 'closed' ? 'eyes closed' : displayState;
+    this.mouthSourceEl.textContent = sourceLabel;
+    this.mouthFillEl.style.width = `${Math.round(Math.max(0, Math.min(1, level)) * 100)}%`;
+    this.mouthFillEl.dataset.state = displayState;
+    this.mouthTalkMark.style.left = `${Math.round(talkingThreshold * 100)}%`;
+    this.mouthLoudMark.style.left = `${Math.round(Math.max(talkingThreshold + 0.05, loudThreshold) * 100)}%`;
   }
 
   setPreviewVisible(visible: boolean): void {
@@ -38,6 +61,7 @@ export class UiOverlay {
   setUiHidden(hidden: boolean): void {
     this.uiHidden = hidden;
     this.statusEl.hidden = hidden;
+    this.mouthMeterEl.hidden = hidden;
     this.previewEl.hidden = hidden || !this.previewShouldShow;
   }
 }

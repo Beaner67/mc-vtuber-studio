@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import type { ParsedSkin } from '../skin/skinLoader';
 import type { ProcessedFacePose } from '../tracking/math';
-import { getSkinPartLayout, sampleSkinRGBA, type PartUVBox } from './skinMapping';
+import { hexToRgb, type FaceGrid } from '../faces/faceModel';
+import { getSkinPartLayout, type PartUVBox } from './skinMapping';
 import {
   buildInnerVoxelGeometry,
   buildOuterFlatGeometry,
@@ -59,13 +60,11 @@ export class MinecraftModel {
   private flatLitMat: THREE.MeshStandardMaterial;
   private flatUnlitMat: THREE.MeshBasicMaterial;
 
-  private eyelidGeo: THREE.PlaneGeometry;
-  private eyelidLeftMat: THREE.MeshStandardMaterial;
-  private eyelidLeftUnlitMat: THREE.MeshBasicMaterial;
-  private eyelidRightMat: THREE.MeshStandardMaterial;
-  private eyelidRightUnlitMat: THREE.MeshBasicMaterial;
-  private eyelidLeft: THREE.Mesh;
-  private eyelidRight: THREE.Mesh;
+  private facePixelGeo: THREE.PlaneGeometry;
+  private faceLitMat: THREE.MeshStandardMaterial;
+  private faceUnlitMat: THREE.MeshBasicMaterial;
+  private faceOverlay: THREE.InstancedMesh;
+  private lastFaceGrid: FaceGrid | null = null;
   private headCenterGroup = new THREE.Group();
 
   constructor(skin: ParsedSkin, config: ModelConfig) {
@@ -94,21 +93,21 @@ export class MinecraftModel {
       side: THREE.DoubleSide,
     });
 
-    this.eyelidGeo = new THREE.PlaneGeometry(2 * PIXEL_UNIT, 2 * PIXEL_UNIT);
-    this.eyelidLeftMat = new THREE.MeshStandardMaterial({ roughness: this.config.roughness, metalness: 0.05 });
-    this.eyelidLeftUnlitMat = new THREE.MeshBasicMaterial();
-    this.eyelidRightMat = new THREE.MeshStandardMaterial({ roughness: this.config.roughness, metalness: 0.05 });
-    this.eyelidRightUnlitMat = new THREE.MeshBasicMaterial();
-
-    this.eyelidLeft = new THREE.Mesh(this.eyelidGeo, this.eyelidLeftMat);
-    this.eyelidRight = new THREE.Mesh(this.eyelidGeo, this.eyelidRightMat);
-    this.eyelidLeft.userData.isEyelid = 'left';
-    this.eyelidRight.userData.isEyelid = 'right';
-    this.eyelidLeft.visible = false;
-    this.eyelidRight.visible = false;
+    this.facePixelGeo = new THREE.PlaneGeometry(PIXEL_UNIT, PIXEL_UNIT);
+    this.faceLitMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: this.config.roughness,
+      metalness: 0.05,
+    });
+    this.faceUnlitMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.faceOverlay = new THREE.InstancedMesh(this.facePixelGeo, this.faceLitMat, 64);
+    this.faceOverlay.userData.isFaceOverlay = true;
+    this.syncFaceOverlayMatrices();
+    const initCol = new THREE.Color(1, 1, 1);
+    for (let i = 0; i < 64; i++) this.faceOverlay.setColorAt(i, initCol);
+    if (this.faceOverlay.instanceColor) this.faceOverlay.instanceColor.needsUpdate = true;
 
     this.syncTexture();
-    this.syncEyelidColors();
     this.rebuildGeometry();
     this.applyTransformOnly();
   }
@@ -121,8 +120,8 @@ export class MinecraftModel {
 
   setSkin(skin: ParsedSkin): void {
     this.skin = skin;
+    this.lastFaceGrid = null;
     this.syncTexture();
-    this.syncEyelidColors();
     this.rebuildGeometry();
     this.applyTransformOnly();
   }
@@ -141,8 +140,11 @@ export class MinecraftModel {
     if (prev.roughness !== next.roughness) {
       this.innerLitMat.roughness = next.roughness;
       this.flatLitMat.roughness = next.roughness;
-      this.eyelidLeftMat.roughness = next.roughness;
-      this.eyelidRightMat.roughness = next.roughness;
+      this.faceLitMat.roughness = next.roughness;
+    }
+
+    if (prev.voxelSize !== next.voxelSize) {
+      this.syncFaceOverlayMatrices();
     }
 
     if (needsRebuild) {
@@ -161,9 +163,6 @@ export class MinecraftModel {
 
     const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
     this.bodyPivot.position.set(pose.leanX, baseBodyY + pose.leanY, pose.leanZ);
-
-    this.eyelidLeft.visible = pose.blinkLeft;
-    this.eyelidRight.visible = pose.blinkRight;
   }
 
   resetFacePose(): void {
@@ -171,21 +170,46 @@ export class MinecraftModel {
     this.bodyPivot.rotation.set(0, 0, 0);
     const baseBodyY = this.config.showLegs ? 12 * PIXEL_UNIT : 6 * PIXEL_UNIT;
     this.bodyPivot.position.set(0, baseBodyY, 0);
-    this.eyelidLeft.visible = false;
-    this.eyelidRight.visible = false;
   }
 
-  private syncEyelidColors(): void {
-    const s = this.skin.hdScale;
-    const rightCol = sampleSkinRGBA(this.skin.pixels, this.skin.width, this.skin.height, 9 * s, 10 * s);
-    const leftCol = sampleSkinRGBA(this.skin.pixels, this.skin.width, this.skin.height, 14 * s, 10 * s);
+  setFace8x8(grid: FaceGrid, forceShow = true): void {
+    this.faceOverlay.visible = forceShow;
+    if (!forceShow) return;
 
-    const setMatColor = (lit: THREE.MeshStandardMaterial, unlit: THREE.MeshBasicMaterial, r: number, g: number, b: number) => {
-      lit.color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
-      unlit.color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
-    };
-    setMatColor(this.eyelidRightMat, this.eyelidRightUnlitMat, rightCol.r, rightCol.g, rightCol.b);
-    setMatColor(this.eyelidLeftMat, this.eyelidLeftUnlitMat, leftCol.r, leftCol.g, leftCol.b);
+    const prev = this.lastFaceGrid;
+    let changed = false;
+    const col = new THREE.Color();
+
+    for (let i = 0; i < 64; i++) {
+      const hex = grid[i];
+      if (!prev || prev[i] !== hex) {
+        const [r, g, b] = hexToRgb(hex);
+        col.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+        this.faceOverlay.setColorAt(i, col);
+        changed = true;
+      }
+    }
+
+    if (changed && this.faceOverlay.instanceColor) {
+      this.faceOverlay.instanceColor.needsUpdate = true;
+      this.lastFaceGrid = [...grid];
+    }
+  }
+
+  private syncFaceOverlayMatrices(): void {
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const s = new THREE.Vector3(this.config.voxelSize, this.config.voxelSize, 1);
+    const p = new THREE.Vector3();
+
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        p.set((x - 3.5) * PIXEL_UNIT, (3.5 - y) * PIXEL_UNIT, 4.006 * PIXEL_UNIT);
+        m.compose(p, q, s);
+        this.faceOverlay.setMatrixAt(y * 8 + x, m);
+      }
+    }
+    this.faceOverlay.instanceMatrix.needsUpdate = true;
   }
 
   private syncTexture(): void {
@@ -218,10 +242,8 @@ export class MinecraftModel {
     const lit = this.config.shading === 'lit';
     this.root.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      if (obj.userData.isEyelid === 'left') {
-        obj.material = lit ? this.eyelidLeftMat : this.eyelidLeftUnlitMat;
-      } else if (obj.userData.isEyelid === 'right') {
-        obj.material = lit ? this.eyelidRightMat : this.eyelidRightUnlitMat;
+      if (obj.userData.isFaceOverlay) {
+        obj.material = lit ? this.faceLitMat : this.faceUnlitMat;
       } else {
         obj.material = obj.userData.isFlatOuter ? flatMat : innerMat;
       }
@@ -291,7 +313,7 @@ export class MinecraftModel {
 
   private clearChildGeometries(): void {
     this.root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj !== this.eyelidLeft && obj !== this.eyelidRight) {
+      if (obj instanceof THREE.Mesh && obj !== this.faceOverlay) {
         obj.geometry.dispose();
       }
     });
@@ -326,11 +348,7 @@ export class MinecraftModel {
     this.headPivot.position.set(0, 12 * PIXEL_UNIT, 0);
     const head = this.createPartGroup(parts.head, parts.hat);
     this.headCenterGroup.position.set(0, 4 * PIXEL_UNIT, 0);
-    this.headCenterGroup.add(head);
-
-    this.eyelidRight.position.set(-2 * PIXEL_UNIT, 0, 4.02 * PIXEL_UNIT);
-    this.eyelidLeft.position.set(2 * PIXEL_UNIT, 0, 4.02 * PIXEL_UNIT);
-    this.headCenterGroup.add(this.eyelidRight, this.eyelidLeft);
+    this.headCenterGroup.add(head, this.faceOverlay);
     this.applyMaterialMode();
 
     this.headPivot.add(this.headCenterGroup);
@@ -373,11 +391,9 @@ export class MinecraftModel {
 
   dispose(): void {
     this.clearChildGeometries();
-    this.eyelidGeo.dispose();
-    this.eyelidLeftMat.dispose();
-    this.eyelidLeftUnlitMat.dispose();
-    this.eyelidRightMat.dispose();
-    this.eyelidRightUnlitMat.dispose();
+    this.facePixelGeo.dispose();
+    this.faceLitMat.dispose();
+    this.faceUnlitMat.dispose();
     this.skinTexture?.dispose();
     this.innerLitMat.dispose();
     this.innerUnlitMat.dispose();

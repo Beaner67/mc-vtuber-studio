@@ -17,6 +17,17 @@ import {
 import { listVideoDevices, WebcamManager } from './tracking/webcam';
 import { PreviewOverlay } from './tracking/previewOverlay';
 import { FaceTracker } from './tracking/faceTracker';
+import { listAudioDevices, MicManager } from './audio/mic';
+import { DEFAULT_MOUTH_CONFIG, MouthTracker, type MouthConfig } from './tracking/mouth';
+import {
+  cloneFaceSet,
+  composeFace8x8,
+  guessStarterFaces,
+  loadFacesFromStorage,
+  saveFacesToStorage,
+  type FaceSet,
+} from './faces/faceModel';
+import { FaceEditorModal } from './faces/faceEditor';
 import { createStudioGui } from './ui/gui';
 import { UiOverlay } from './ui/notifications';
 
@@ -56,12 +67,23 @@ scene.add(hemiLight, keyLight, rimLight);
 let currentSkin: ParsedSkin = createPlaceholderSkin();
 let modelConfig: ModelConfig = { ...DEFAULT_MODEL_CONFIG };
 let trackingConfig: TrackingConfig = { ...DEFAULT_TRACKING_CONFIG };
+let mouthConfig: MouthConfig = { ...DEFAULT_MOUTH_CONFIG };
+
+let activeFaces: FaceSet = loadFacesFromStorage() ?? guessStarterFaces(currentSkin);
+let facesCustomized = loadFacesFromStorage() !== null;
+
 const model = new MinecraftModel(currentSkin, modelConfig);
+model.setFace8x8(activeFaces.normal, facesCustomized || currentSkin.hdScale === 1);
 scene.add(model.root);
 
 const faceTracker = new FaceTracker();
 const pipeline = new TrackingPipeline();
+const mic = new MicManager();
+const mouthTracker = new MouthTracker();
+
 let latestRawSample: RawFaceSample | null = null;
+let lastBlinkLeft = false;
+let lastBlinkRight = false;
 let trackingNote = 'Tracking off';
 
 function updateStatusPill(): void {
@@ -96,6 +118,10 @@ function syncPreviewVisibility(): void {
 function applySkin(next: ParsedSkin): void {
   currentSkin = next;
   model.setSkin(next);
+  activeFaces = guessStarterFaces(next);
+  facesCustomized = false;
+  saveFacesToStorage(activeFaces);
+  faceEditor.render();
   updateStatusPill();
   ui.showToast(`Loaded ${next.label} (${model.isSlimEffective() ? 'slim' : 'classic'})`);
 }
@@ -109,12 +135,12 @@ async function handleFile(file: File): Promise<void> {
   }
 }
 
-async function refreshCameras(): Promise<void> {
+async function refreshDevices(): Promise<void> {
   try {
-    const devices = await listVideoDevices();
-    studioGui.setCameraOptions(devices);
+    studioGui.setCameraOptions(await listVideoDevices());
+    studioGui.setMicOptions(await listAudioDevices());
   } catch {
-    // Ignore permission-denied enumerate errors before webcam start
+    // Ignore permission errors before first capture
   }
 }
 
@@ -127,7 +153,22 @@ function calibratePose(): void {
   ui.showToast('Calibrated neutral pose');
 }
 
-const studioGui = createStudioGui(modelConfig, trackingConfig, {
+const faceEditor = new FaceEditorModal({
+  getFaces: () => cloneFaceSet(activeFaces),
+  onChange: (next) => {
+    activeFaces = next;
+    facesCustomized = true;
+    saveFacesToStorage(activeFaces);
+  },
+  onGuessFromSkin: () => {
+    activeFaces = guessStarterFaces(currentSkin);
+    facesCustomized = false;
+    saveFacesToStorage(activeFaces);
+    ui.showToast('Reset starter faces from skin');
+  },
+});
+
+const studioGui = createStudioGui(modelConfig, trackingConfig, mouthConfig, {
   onUploadClick: () => fileInput.click(),
   onLoadUsername: async (username) => {
     try {
@@ -151,6 +192,8 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, {
       webcam.stop();
       pipeline.reset();
       latestRawSample = null;
+      lastBlinkLeft = false;
+      lastBlinkRight = false;
       model.resetFacePose();
       preview.draw(undefined, 'off');
       syncPreviewVisibility();
@@ -164,7 +207,7 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, {
       trackingNote = 'Starting camera...';
       updateStatusPill();
       await webcam.start(trackingConfig.cameraId);
-      await refreshCameras();
+      await refreshDevices();
       trackingNote = 'Loading face model...';
       updateStatusPill();
       await faceTracker.init();
@@ -201,12 +244,38 @@ const studioGui = createStudioGui(modelConfig, trackingConfig, {
     trackingConfig = next;
     syncPreviewVisibility();
   },
+  onToggleMic: async () => {
+    if (mic.isActive()) {
+      mic.stop();
+      mouthTracker.reset();
+      studioGui.setMicButtonLabel(false);
+      ui.showToast('Microphone stopped');
+      return;
+    }
+    try {
+      await mic.start(mouthConfig.micId, mouthConfig.noiseSuppression);
+      await refreshDevices();
+      studioGui.setMicButtonLabel(true);
+      ui.showToast('Microphone active');
+    } catch (err) {
+      mic.stop();
+      studioGui.setMicButtonLabel(false);
+      ui.showToast(err instanceof Error ? err.message : 'Microphone access denied.', true);
+    }
+  },
+  onMouthConfigChange: (next) => {
+    mouthConfig = next;
+    void mic.reconfigure(next.micId, next.noiseSuppression).catch(() => {
+      ui.showToast('Failed to switch microphone settings.', true);
+    });
+  },
+  onOpenFaceEditor: () => faceEditor.open(),
 });
 
 updateStatusPill();
-void refreshCameras();
+void refreshDevices();
 navigator.mediaDevices?.addEventListener('devicechange', () => {
-  void refreshCameras();
+  void refreshDevices();
 });
 
 fileInput.addEventListener('change', () => {
@@ -275,6 +344,7 @@ function animate(now = performance.now()): void {
   const dt = Math.max(1e-3, Math.min(0.1, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
 
+  let faceAvail = false;
   if (webcam.isActive()) {
     const detected = faceTracker.detect(webcamVideo, now);
     if (detected) {
@@ -283,6 +353,8 @@ function animate(now = performance.now()): void {
 
       const { pose, status } = pipeline.step(detected.sample, dt, trackingConfig);
       model.applyFacePose(pose);
+      lastBlinkLeft = pose.blinkLeft;
+      lastBlinkRight = pose.blinkRight;
 
       if (status !== lastFaceStatus) {
         lastFaceStatus = status;
@@ -298,7 +370,41 @@ function animate(now = performance.now()): void {
         }
       }
     }
+    faceAvail = Boolean(latestRawSample?.hasFace);
   }
+
+  const micAvail = mic.isActive();
+  const micLevel = micAvail ? mic.getLevel(mouthConfig.micBoost) : 0;
+  const jawOpen = faceAvail && latestRawSample ? latestRawSample.jawOpen : 0;
+
+  const mouthRes = mouthTracker.step(
+    { micAvailable: micAvail, micLevel, faceAvailable: faceAvail, jawOpen },
+    dt,
+    mouthConfig,
+    lastBlinkLeft && lastBlinkRight,
+  );
+
+  ui.updateMouthMeter(
+    mouthRes.level,
+    mouthConfig.talkingThreshold,
+    mouthConfig.loudThreshold,
+    mouthRes.displayState,
+    mouthRes.activeSourceLabel,
+  );
+
+  const composedFace = composeFace8x8(
+    activeFaces,
+    mouthRes.mouthState,
+    lastBlinkLeft,
+    lastBlinkRight,
+  );
+  const showOverlay =
+    facesCustomized ||
+    currentSkin.hdScale === 1 ||
+    mouthRes.mouthState !== 'normal' ||
+    lastBlinkLeft ||
+    lastBlinkRight;
+  model.setFace8x8(composedFace, showOverlay);
 
   controls.update();
   renderer.render(scene, camera);

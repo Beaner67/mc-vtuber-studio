@@ -78,6 +78,7 @@ export class FaceTracker {
           leanZ: 0,
           blinkLeft: 0,
           blinkRight: 0,
+          jawOpen: 0,
           hasFace: false,
         },
       };
@@ -114,6 +115,7 @@ export class FaceTracker {
         leanZ: eyeSpan - 0.14,
         blinkLeft: getBlendshape(cats, 'eyeBlinkLeft'),
         blinkRight: getBlendshape(cats, 'eyeBlinkRight'),
+        jawOpen: Math.min(1, getBlendshape(cats, 'jawOpen') * 1.4),
         hasFace: true,
       },
     };

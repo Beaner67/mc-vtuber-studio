@@ -1,7 +1,9 @@
 import GUI, { type Controller } from 'lil-gui';
 import type { ArmMode, ModelConfig, OuterLayerMode, ShadingMode } from '../model/MinecraftModel';
 import type { PreviewOverlayMode, PreviewSize, TrackingConfig } from '../tracking/math';
+import type { MouthConfig, MouthSource } from '../tracking/mouth';
 import type { CameraDeviceOption } from '../tracking/webcam';
+import type { AudioDeviceOption } from '../audio/mic';
 
 export interface GuiCallbacks {
   onUploadClick: () => void;
@@ -13,11 +15,15 @@ export interface GuiCallbacks {
   onCalibrate: () => void;
   onResetCalibration: () => void;
   onTrackingConfigChange: (config: TrackingConfig) => void;
+  onToggleMic: () => Promise<void>;
+  onMouthConfigChange: (config: MouthConfig) => void;
+  onOpenFaceEditor: () => void;
 }
 
 export function createStudioGui(
   initialModel: ModelConfig,
   initialTracking: TrackingConfig,
+  initialMouth: MouthConfig,
   callbacks: GuiCallbacks,
 ) {
   const gui = new GUI({ title: 'Minecraft VTuber', width: 290 });
@@ -33,8 +39,13 @@ export function createStudioGui(
     },
     calibrate: () => callbacks.onCalibrate(),
     resetCalibration: () => callbacks.onResetCalibration(),
+    toggleMic: () => {
+      void callbacks.onToggleMic();
+    },
+    openFaceEditor: () => callbacks.onOpenFaceEditor(),
     ...initialModel,
     ...initialTracking,
+    ...initialMouth,
   };
 
   const emitModel = () => {
@@ -68,6 +79,18 @@ export function createStudioGui(
       allowWinks: state.allowWinks,
       recenterOnLost: state.recenterOnLost,
       recenterDelaySec: state.recenterDelaySec,
+    });
+  };
+
+  const emitMouth = () => {
+    callbacks.onMouthConfigChange({
+      micId: state.micId,
+      micBoost: state.micBoost,
+      noiseSuppression: state.noiseSuppression,
+      mouthSource: state.mouthSource as MouthSource,
+      mouthHoldMs: state.mouthHoldMs,
+      talkingThreshold: state.talkingThreshold,
+      loudThreshold: state.loudThreshold,
     });
   };
 
@@ -123,30 +146,56 @@ export function createStudioGui(
   headFolder.add(state, 'invertNod').name('Invert Nod').onChange(emitTracking);
   headFolder.add(state, 'bodyFollow', 0, 1, 0.05).name('Body Follow').onChange(emitTracking);
   headFolder.add(state, 'leanAmount', 0, 1.5, 0.05).name('Lean Amount').onChange(emitTracking);
+  headFolder.close();
 
   const blinkFolder = gui.addFolder('Blinks & Face Lost');
   blinkFolder.add(state, 'blinkThreshold', 0.2, 0.85, 0.05).name('Blink Threshold').onChange(emitTracking);
-  blinkFolder.add(state, 'allowWinks').name('Allow Winks').onChange(emitTracking);
+  blinkFolder.add(state, 'allowWinks').name('Individual Blinking').onChange(emitTracking);
   blinkFolder.add(state, 'recenterOnLost').name('Re-centre Lost').onChange(emitTracking);
   blinkFolder.add(state, 'recenterDelaySec', 0.5, 10, 0.5).name('Lost Delay (s)').onChange(emitTracking);
+  blinkFolder.close();
+
+  // Phase 3: Mouth & Faces
+  const mouthFolder = gui.addFolder('Mouth & Faces');
+  const micBtn = mouthFolder.add(state, 'toggleMic').name('Start Mic');
+  let micCtrl: Controller = mouthFolder
+    .add(state, 'micId', { Default: '' })
+    .name('Microphone')
+    .onChange(emitMouth);
+  mouthFolder.add(state, 'mouthSource', ['either', 'mic', 'face', 'both']).name('Source').onChange(emitMouth);
+  mouthFolder.add(state, 'micBoost', 0.5, 8.0, 0.1).name('Mic Boost').onChange(emitMouth);
+  mouthFolder.add(state, 'noiseSuppression').name('Noise Suppress').onChange(emitMouth);
+  mouthFolder.add(state, 'talkingThreshold', 0.05, 0.6, 0.02).name('Talking Thresh').onChange(emitMouth);
+  mouthFolder.add(state, 'loudThreshold', 0.2, 0.95, 0.02).name('Loud Thresh').onChange(emitMouth);
+  mouthFolder.add(state, 'mouthHoldMs', 0, 600, 20).name('Hold Time (ms)').onChange(emitMouth);
+  mouthFolder.add(state, 'openFaceEditor').name('Edit 8×8 Faces...');
+
+  const buildDeviceMap = (devices: { deviceId: string; label: string }[]) => {
+    const opts: Record<string, string> = { Default: '' };
+    for (const d of devices) {
+      let key = d.label;
+      let n = 2;
+      while (key in opts) key = `${d.label} (${n++})`;
+      opts[key] = d.deviceId;
+    }
+    return opts;
+  };
 
   return {
     gui,
     setWebcamButtonLabel(running: boolean) {
       webcamBtn.name(running ? 'Stop Webcam' : 'Start Webcam');
     },
+    setMicButtonLabel(running: boolean) {
+      micBtn.name(running ? 'Stop Mic' : 'Start Mic');
+    },
     setCameraOptions(devices: CameraDeviceOption[]) {
-      const opts: Record<string, string> = { Default: '' };
-      for (const d of devices) {
-        let key = d.label;
-        let n = 2;
-        while (key in opts) {
-          key = `${d.label} (${n++})`;
-        }
-        opts[key] = d.deviceId;
-      }
-      cameraCtrl = cameraCtrl.options(opts);
+      cameraCtrl = cameraCtrl.options(buildDeviceMap(devices));
       cameraCtrl.updateDisplay();
+    },
+    setMicOptions(devices: AudioDeviceOption[]) {
+      micCtrl = micCtrl.options(buildDeviceMap(devices));
+      micCtrl.updateDisplay();
     },
   };
 }
