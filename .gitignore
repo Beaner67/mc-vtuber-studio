@@ -3,3 +3,5 @@ dist
 server/data
 *.tsbuildinfo
 .DS_Store
+.env
+.env.*

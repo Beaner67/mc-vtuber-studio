@@ -53,6 +53,21 @@ describe('Phase 6: Settings Export/Import/Reset & Performance', () => {
     expect(sample.fps).toBeGreaterThan(0);
     expect(sample.frameMs).toBeGreaterThan(0);
 
+    // Capture baseline FPS without hand tracking, then verify FPS cost reporting when hand tracking runs
+    for (let t = 700; t <= 1200; t += 100) {
+      mon.record(t, 5, 2, 1, 2, 0, false, true);
+    }
+    const baseSample = mon.getLatest();
+    expect(baseSample.fpsCost).toBe(0);
+
+    for (let t = 1350; t <= 2000; t += 150) {
+      mon.record(t, 12, 2, 1, 2, 10, true, true);
+    }
+    const handSample = mon.getLatest();
+    expect(handSample.handMs).toBeGreaterThan(0);
+    expect(handSample.handInferMs).toBe(10);
+    expect(handSample.fpsCost).toBeGreaterThan(0);
+
     expect(parseResolution('1280x720')).toEqual({ width: 1280, height: 720 });
     expect(shadowQualityToMapSize('off')).toBeNull();
     expect(shadowQualityToMapSize('high')).toBe(2048);

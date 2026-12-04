@@ -24,7 +24,13 @@ import { PreviewOverlay } from './tracking/previewOverlay';
 import type { WorkerTrackerClient } from './tracking/workerTracker';
 import { listAudioDevices, MicManager } from './audio/mic';
 import { MouthTracker, type MouthConfig } from './tracking/mouth';
-import { ArmPoseSolver, type ArmPoseConfig, type ArmRigOutput, type PoseLandmarkPoint } from './tracking/poseMath';
+import {
+  ArmPoseSolver,
+  type ArmPoseConfig,
+  type ArmRigOutput,
+  type HandDetectionInput,
+  type PoseLandmarkPoint,
+} from './tracking/poseMath';
 import { BackgroundController, type BackgroundConfig } from './scene/background';
 import { SceneLighting, type CustomLightSpec, type LightingConfig } from './scene/lighting';
 import { applyCameraPreset, applyCameraSettings, type CameraConfig } from './scene/camera';
@@ -42,6 +48,7 @@ import {
   parseImportedSettings,
   saveStateToStorage,
   serializeSettings,
+  SETTINGS_STORAGE_KEY,
   type SavedAppState,
 } from './storage/settingsStore';
 import {
@@ -54,7 +61,13 @@ import {
   type FaceSet,
 } from './faces/faceModel';
 import { FaceEditorModal } from './faces/faceEditor';
-import { ObsClient, type ObsPoseMessage } from './obs/obsClient';
+import {
+  ObsClient,
+  type ObsAppearancePayload,
+  type ObsPoseMessage,
+  type ObsSkinKind,
+  type ServerConfig,
+} from './obs/obsClient';
 import { createStudioGui } from './ui/gui';
 import { UiOverlay } from './ui/notifications';
 
@@ -128,10 +141,22 @@ function applyShadowSettings(): void {
 
 bgController.applyConfig(bgConfig);
 
+const hasLocalSavedState = (() => {
+  try {
+    return Boolean(localStorage.getItem(SETTINGS_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+})();
 let currentSkin: ParsedSkin = createPlaceholderSkin();
+let currentSkinKind: ObsSkinKind = 'placeholder';
 let skinDataUrl: string | null = initialSaved.skinDataUrl ?? null;
+let serverSkinDataUrl: string | null = initialSaved.skinDataUrl ?? null;
 let activeFaces: FaceSet = initialSaved.faces ? cloneFaceSet(initialSaved.faces) : guessStarterFaces(currentSkin);
 let facesCustomized = Boolean(initialSaved.faces);
+let hasRemoteAppearance = false;
+let startupSkinPromise: Promise<void> = Promise.resolve();
+let overlayApplyQueue: Promise<void> = Promise.resolve();
 
 const model = new MinecraftModel(currentSkin, modelConfig);
 model.setFace8x8(activeFaces.normal, facesCustomized || currentSkin.hdScale === 1);
@@ -147,16 +172,75 @@ const armSolver = new ArmPoseSolver();
 const perfMonitor = new PerfMonitor();
 
 let latestRawSample: RawFaceSample | null = null;
+let targetFacePose: ProcessedFacePose = { ...NEUTRAL_POSE };
 let latestFacePose: ProcessedFacePose = { ...NEUTRAL_POSE };
+let lastFaceTimestampMs = 0;
 let latestPoseLandmarks: PoseLandmarkPoint[] | undefined;
 let latestPoseWorldLandmarks: PoseLandmarkPoint[] | undefined;
+let latestHandDetections: HandDetectionInput[] | undefined;
 let lastBlinkLeft = false;
 let lastBlinkRight = false;
 let trackingNote = 'Tracking off';
 let persistTimer = 0;
+let appearanceTimer = 0;
 
 let obsClient: ObsClient | null = null;
+let obsAuthKey: string | undefined;
+let obsRequireKeys = false;
 let connectedOverlays = 0;
+
+const ROOM_KEYS_STORAGE_KEY = 'mc-vtuber:room-keys:v1';
+
+interface StoredRoomKeys {
+  ownerKey: string;
+  viewKey: string | null;
+}
+
+function loadRoomKeys(): StoredRoomKeys | null {
+  try {
+    const raw = localStorage.getItem(ROOM_KEYS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredRoomKeys>;
+    if (typeof parsed.ownerKey === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(parsed.ownerKey)) {
+      return {
+        ownerKey: parsed.ownerKey,
+        viewKey:
+          typeof parsed.viewKey === 'string' && /^[0-9a-f]{32}$/.test(parsed.viewKey)
+            ? parsed.viewKey
+            : null,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveRoomKeys(keys: StoredRoomKeys): void {
+  try {
+    localStorage.setItem(ROOM_KEYS_STORAGE_KEY, JSON.stringify(keys));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearRoomKeys(): void {
+  try {
+    localStorage.removeItem(ROOM_KEYS_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+function parseHashParam(name: string): string | null {
+  try {
+    const raw = window.location.hash.replace(/^#/, '');
+    if (!raw) return null;
+    return new URLSearchParams(raw).get(name);
+  } catch {
+    return null;
+  }
+}
 
 // Overlay mode cached pose objects
 const remoteLeftUpper = new THREE.Quaternion();
@@ -207,6 +291,122 @@ function scheduleSave(): void {
       void obsClient.pushState(state);
     }
   }, 150);
+}
+
+function collectAppearancePayload(): ObsAppearancePayload {
+  return {
+    skinDataUrl: currentSkinKind === 'custom' ? serverSkinDataUrl : null,
+    skinKind: currentSkinKind,
+    skinLabel: currentSkin.label,
+    armMode: modelConfig.armMode,
+    detectedSlim: currentSkin.detectedSlim,
+    faces: cloneFaceSet(activeFaces),
+    facesCustomized,
+    updatedAt: Date.now(),
+  };
+}
+
+function pushAppearanceNow(): void {
+  window.clearTimeout(appearanceTimer);
+  if (obsClient && !isOverlayMode) {
+    void obsClient.pushAppearance(collectAppearancePayload());
+  }
+}
+
+function scheduleAppearancePush(): void {
+  window.clearTimeout(appearanceTimer);
+  appearanceTimer = window.setTimeout(() => {
+    if (obsClient && !isOverlayMode) {
+      void obsClient.pushAppearance(collectAppearancePayload());
+    }
+  }, 40);
+}
+
+function syncCurrentFaceOverlay(): void {
+  const showOverlay = facesCustomized || currentSkin.hdScale === 1;
+  model.setFace8x8(activeFaces.normal, showOverlay);
+}
+
+function enqueueOverlayTask(fn: () => Promise<void>): void {
+  overlayApplyQueue = overlayApplyQueue.then(fn).catch(() => {});
+}
+
+async function applyRemoteAppearance(appearance: ObsAppearancePayload): Promise<void> {
+  hasRemoteAppearance = true;
+  remoteFaceGrid = null;
+
+  const nextKind: ObsSkinKind =
+    appearance.skinKind === 'custom' && appearance.skinDataUrl
+      ? 'custom'
+      : appearance.skinKind === 'placeholder'
+        ? 'placeholder'
+        : 'default';
+
+  if (nextKind === 'custom' && appearance.skinDataUrl) {
+    const sameSkin =
+      currentSkinKind === 'custom' &&
+      serverSkinDataUrl === appearance.skinDataUrl &&
+      currentSkin.detectedSlim === Boolean(appearance.detectedSlim) &&
+      currentSkin.label === (appearance.skinLabel || 'Saved Skin');
+    if (!sameSkin) {
+      try {
+        currentSkin = await loadSkinFromDataUrl(
+          appearance.skinDataUrl,
+          appearance.skinLabel || 'Saved Skin',
+          appearance.detectedSlim,
+        );
+        currentSkinKind = 'custom';
+        serverSkinDataUrl = appearance.skinDataUrl;
+        skinDataUrl = skinToDataUrl(currentSkin);
+        model.setSkin(currentSkin);
+      } catch {
+        currentSkin = createPlaceholderSkin();
+        currentSkinKind = 'placeholder';
+        serverSkinDataUrl = null;
+        skinDataUrl = null;
+        model.setSkin(currentSkin);
+      }
+    }
+  } else if (nextKind === 'default') {
+    if (currentSkinKind !== 'default') {
+      try {
+        currentSkin = await loadDefaultSkin();
+        currentSkinKind = 'default';
+      } catch {
+        currentSkin = createPlaceholderSkin();
+        currentSkinKind = 'placeholder';
+      }
+      serverSkinDataUrl = null;
+      skinDataUrl = null;
+      model.setSkin(currentSkin);
+    }
+  } else if (currentSkinKind !== 'placeholder') {
+    currentSkin = createPlaceholderSkin();
+    currentSkinKind = 'placeholder';
+    serverSkinDataUrl = null;
+    skinDataUrl = null;
+    model.setSkin(currentSkin);
+  }
+
+  if (
+    appearance.armMode === 'auto' ||
+    appearance.armMode === 'classic' ||
+    appearance.armMode === 'slim'
+  ) {
+    if (modelConfig.armMode !== appearance.armMode) {
+      modelConfig = { ...modelConfig, armMode: appearance.armMode };
+      model.updateConfig(modelConfig);
+    }
+  }
+
+  if (appearance.faces) {
+    activeFaces = cloneFaceSet(appearance.faces);
+    facesCustomized = Boolean(appearance.facesCustomized);
+  } else {
+    activeFaces = guessStarterFaces(currentSkin);
+    facesCustomized = false;
+  }
+  syncCurrentFaceOverlay();
 }
 
 function updateStatusPill(): void {
@@ -290,7 +490,9 @@ function syncPreviewVisibility(): void {
 
 function applySkin(next: ParsedSkin, preserveFaces = false, isDefault = false, silent = false): void {
   currentSkin = next;
+  currentSkinKind = isDefault ? 'default' : 'custom';
   skinDataUrl = isDefault ? null : skinToDataUrl(next);
+  serverSkinDataUrl = isDefault ? null : skinToDataUrl(next, Infinity);
   model.setSkin(next);
   modelType = 'minecraft';
   model.root.visible = true;
@@ -302,8 +504,10 @@ function applySkin(next: ParsedSkin, preserveFaces = false, isDefault = false, s
     clearStoredFaces();
     faceEditor.render();
   }
+  syncCurrentFaceOverlay();
   updateStatusPill();
   if (!silent) {
+    pushAppearanceNow();
     scheduleSave();
     ui.showToast(`Loaded ${next.label} (${model.isSlimEffective() ? 'slim' : 'classic'})`);
   }
@@ -323,10 +527,16 @@ function handleBackgroundFile(file: File): void {
 }
 
 async function applyImportedState(imported: SavedAppState, fromRemote = false): Promise<void> {
+  const preserveAppearanceFromRemote = fromRemote && hasRemoteAppearance;
+  const savedArmMode = modelConfig.armMode;
+
   modelType = imported.modelType === 'vrm' && vrmModel ? 'vrm' : 'minecraft';
   model.root.visible = modelType === 'minecraft';
   if (vrmModel) vrmModel.root.visible = modelType === 'vrm';
-  modelConfig = { ...imported.model };
+  modelConfig = {
+    ...imported.model,
+    armMode: preserveAppearanceFromRemote ? savedArmMode : imported.model.armMode,
+  };
   trackingConfig = { ...imported.tracking };
   mouthConfig = { ...imported.mouth };
   armConfig = { ...imported.arms };
@@ -336,40 +546,52 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
   cameraConfig = { ...imported.camera };
   perfConfig = { ...imported.performance };
 
-  if (imported.skinDataUrl) {
-    if (imported.skinDataUrl !== skinDataUrl) {
+  if (!preserveAppearanceFromRemote) {
+    if (imported.skinDataUrl) {
+      if (currentSkinKind !== 'custom' || imported.skinDataUrl !== serverSkinDataUrl) {
+        try {
+          currentSkin = await loadSkinFromDataUrl(imported.skinDataUrl, imported.skinLabel ?? 'Saved Skin');
+          currentSkinKind = 'custom';
+          serverSkinDataUrl = imported.skinDataUrl;
+          skinDataUrl = imported.skinDataUrl;
+          model.setSkin(currentSkin);
+        } catch {
+          currentSkin = createPlaceholderSkin();
+          currentSkinKind = 'placeholder';
+          serverSkinDataUrl = null;
+          skinDataUrl = null;
+          model.setSkin(currentSkin);
+        }
+      }
+    } else if (currentSkinKind !== 'default') {
       try {
-        currentSkin = await loadSkinFromDataUrl(imported.skinDataUrl, imported.skinLabel ?? 'Saved Skin');
-        skinDataUrl = imported.skinDataUrl;
-        model.setSkin(currentSkin);
+        currentSkin = await loadDefaultSkin();
+        currentSkinKind = 'default';
       } catch {
         currentSkin = createPlaceholderSkin();
-        skinDataUrl = null;
-        model.setSkin(currentSkin);
+        currentSkinKind = 'placeholder';
       }
+      serverSkinDataUrl = null;
+      skinDataUrl = null;
+      model.setSkin(currentSkin);
     }
-  } else if (skinDataUrl !== null) {
-    try {
-      currentSkin = await loadDefaultSkin();
-    } catch {
-      currentSkin = createPlaceholderSkin();
-    }
-    skinDataUrl = null;
-    model.setSkin(currentSkin);
   }
 
   model.updateConfig(modelConfig);
 
-  if (imported.faces) {
-    activeFaces = cloneFaceSet(imported.faces);
-    facesCustomized = true;
-    if (!fromRemote) saveFacesToStorage(activeFaces);
-  } else {
-    activeFaces = guessStarterFaces(currentSkin);
-    facesCustomized = false;
-    if (!fromRemote) clearStoredFaces();
+  if (!preserveAppearanceFromRemote) {
+    if (imported.faces) {
+      activeFaces = cloneFaceSet(imported.faces);
+      facesCustomized = true;
+      if (!fromRemote) saveFacesToStorage(activeFaces);
+    } else {
+      activeFaces = guessStarterFaces(currentSkin);
+      facesCustomized = false;
+      if (!fromRemote) clearStoredFaces();
+    }
+    syncCurrentFaceOverlay();
+    if (!fromRemote) faceEditor.render();
   }
-  if (!fromRemote) faceEditor.render();
 
   lighting.clearCustomLights();
   for (const spec of customLights) {
@@ -378,7 +600,20 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
   applyShadowSettings();
   applyRenderScale();
   ui.setPerfVisible(!isOverlayMode && perfConfig.showReadout);
-  if (!isOverlayMode) syncPreviewVisibility();
+  if (!isOverlayMode) {
+    syncPreviewVisibility();
+    if (webcam.isActive() && workerTracker) {
+      if (armConfig.enabled && armConfig.handTracking) {
+        void workerTracker
+          .initHand()
+          .then((conns) => preview.setHandConnections(conns))
+          .catch(() => {});
+      } else {
+        latestHandDetections = undefined;
+        workerTracker.disposeHand();
+      }
+    }
+  }
 
   applyCameraPreset(camera, controls, cameraConfig.preset);
   applyCameraSettings(camera, controls, cameraConfig);
@@ -386,7 +621,12 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
 
   if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
     if (fromRemote) {
-      bgController.setMediaUrl(`/api/background?v=${Date.now()}`, bgConfig.type);
+      if (obsRequireKeys && obsAuthKey) {
+        const bg = await ObsClient.fetchServerBackground(obsAuthKey);
+        if (bg) bgController.setFile(bg.file);
+      } else {
+        bgController.setMediaUrl(`/api/background?v=${Date.now()}`, bgConfig.type);
+      }
     } else {
       const stored = await loadBackgroundBlob().catch(() => null);
       if (stored) bgController.setFile(new File([stored.blob], stored.name, { type: stored.blob.type }));
@@ -398,6 +638,7 @@ async function applyImportedState(imported: SavedAppState, fromRemote = false): 
     studioGui?.syncAll(collectCurrentState());
     updateStatusPill();
     saveStateToStorage(collectCurrentState());
+    pushAppearanceNow();
   }
 }
 
@@ -478,9 +719,13 @@ async function toggleWebcam(): Promise<void> {
       pipeline.reset();
       armSolver.reset();
       latestRawSample = null;
+      targetFacePose = { ...NEUTRAL_POSE };
       latestFacePose = { ...NEUTRAL_POSE };
+      lastFaceTimestampMs = 0;
       latestPoseLandmarks = undefined;
       latestPoseWorldLandmarks = undefined;
+      latestHandDetections = undefined;
+      perfMonitor.resetBaseline();
       lastBlinkLeft = false;
       lastBlinkRight = false;
       model.resetFacePose();
@@ -510,11 +755,18 @@ async function toggleWebcam(): Promise<void> {
       const connections = await workerTracker.initFace();
       if (armConfig.enabled) {
         await workerTracker.initPose(armConfig.poseModel);
+        if (armConfig.handTracking) {
+          const handConns = await workerTracker.initHand();
+          preview.setHandConnections(handConns);
+        }
       }
       preview.setConnections(connections);
       workerTracker.resetState();
       pipeline.reset();
       armSolver.reset();
+      targetFacePose = { ...NEUTRAL_POSE };
+      latestFacePose = { ...NEUTRAL_POSE };
+      lastFaceTimestampMs = 0;
       syncPreviewVisibility();
       studioGui?.setWebcamButtonLabel(true);
       ui.setWebcamState('on');
@@ -542,12 +794,14 @@ const faceEditor = new FaceEditorModal({
     activeFaces = next;
     facesCustomized = true;
     saveFacesToStorage(activeFaces);
+    scheduleAppearancePush();
     scheduleSave();
   },
   onGuessFromSkin: () => {
     activeFaces = guessStarterFaces(currentSkin);
     facesCustomized = false;
     saveFacesToStorage(activeFaces);
+    pushAppearanceNow();
     scheduleSave();
     ui.showToast('Reset starter faces from skin');
   },
@@ -572,10 +826,12 @@ const studioGui = isOverlayMode
         void loadDefaultSkin().then((skin) => applySkin(skin, false, true)).catch(() => applySkin(createPlaceholderSkin(), false, true));
       },
       onModelConfigChange: (next) => {
+        const armModeChanged = next.armMode !== modelConfig.armMode;
         modelConfig = next;
         model.updateConfig(modelConfig);
         vrmModel?.setScale(modelConfig.scale);
         updateStatusPill();
+        if (armModeChanged) pushAppearanceNow();
         scheduleSave();
       },
       onToggleWebcam: toggleWebcam,
@@ -629,15 +885,28 @@ const studioGui = isOverlayMode
       onArmConfigChange: (next) => {
         const modelChanged = next.poseModel !== armConfig.poseModel;
         const enabledNow = next.enabled && !armConfig.enabled;
+        const handEnabledNow = next.enabled && next.handTracking && (!armConfig.handTracking || !armConfig.enabled);
         armConfig = next;
         if (webcam.isActive() && next.enabled && (modelChanged || enabledNow)) {
           void workerTracker?.initPose(next.poseModel).catch((err) => {
             ui.showToast(err instanceof Error ? err.message : 'Failed to load pose model.', true);
           });
         }
+        if (webcam.isActive() && handEnabledNow && workerTracker) {
+          void workerTracker
+            .initHand()
+            .then((conns) => preview.setHandConnections(conns))
+            .catch((err) => {
+              ui.showToast(err instanceof Error ? err.message : 'Failed to load hand model.', true);
+            });
+        }
         if (!next.enabled) {
           latestPoseLandmarks = undefined;
           latestPoseWorldLandmarks = undefined;
+        }
+        if (!next.enabled || !next.handTracking) {
+          latestHandDetections = undefined;
+          workerTracker?.disposeHand();
         }
         scheduleSave();
       },
@@ -759,63 +1028,169 @@ const studioGui = isOverlayMode
           ui.showToast('Reset all settings to defaults');
         });
       },
+      onCreateObsLink: async () => {
+        try {
+          const keys = await ObsClient.createRoom();
+          saveRoomKeys({ ownerKey: keys.ownerKey, viewKey: keys.viewKey });
+          const overlayUrl = `${window.location.origin}/overlay#key=${keys.viewKey}`;
+          studioGui?.setObsRoomState({ requireKeys: true, hasRoom: true, overlayUrl });
+          connectControlObsClient?.(keys.ownerKey, true);
+          void navigator.clipboard?.writeText(overlayUrl).then(
+            () => ui.showToast('Created & copied OBS link'),
+            () => ui.showToast('Created OBS link'),
+          );
+        } catch (err) {
+          ui.showToast(err instanceof Error ? err.message : 'Failed to create OBS link.', true);
+        }
+      },
       onCopyOverlayUrl: (url) => {
         void navigator.clipboard?.writeText(url).then(
-          () => ui.showToast('Copied overlay URL'),
-          () => ui.showToast(`Overlay URL: ${url}`),
+          () => ui.showToast('Copied OBS link'),
+          () => ui.showToast(`OBS link: ${url}`),
+        );
+      },
+      onResetObsLink: async () => {
+        const keys = loadRoomKeys();
+        if (!keys?.ownerKey) {
+          ui.showToast('Create an OBS link first', true);
+          return;
+        }
+        try {
+          const { viewKey } = await ObsClient.resetViewKey(keys.ownerKey);
+          saveRoomKeys({ ownerKey: keys.ownerKey, viewKey });
+          const overlayUrl = `${window.location.origin}/overlay#key=${viewKey}`;
+          studioGui?.setObsRoomState({ requireKeys: true, hasRoom: true, overlayUrl });
+          void navigator.clipboard?.writeText(overlayUrl).then(
+            () => ui.showToast('Reset & copied OBS link — old links disconnected'),
+            () => ui.showToast('Reset OBS link — old links disconnected'),
+          );
+        } catch (err) {
+          ui.showToast(err instanceof Error ? err.message : 'Failed to reset OBS link.', true);
+        }
+      },
+      onCopyOwnerBackupLink: () => {
+        const keys = loadRoomKeys();
+        if (!keys?.ownerKey) {
+          ui.showToast('Create an OBS link first', true);
+          return;
+        }
+        const backupUrl = `${window.location.origin}/#owner=${keys.ownerKey}`;
+        void navigator.clipboard?.writeText(backupUrl).then(
+          () => ui.showToast('Copied owner backup link (keep private)'),
+          () => ui.showToast('Failed to copy owner backup link.', true),
         );
       },
     });
 
+let connectControlObsClient: ((ownerKey?: string, pushLocalBg?: boolean) => void) | null = null;
+
 if (isOverlayMode) {
   ui.setUiHidden(true);
   controls.enabled = false;
-  obsClient = new ObsClient('overlay', {
-    onRemoteState: (state) => {
-      void applyImportedState(state, true);
-    },
-    onRemotePose: (msg: ObsPoseMessage) => {
-      remoteFacePose = msg.face;
-      remoteLeftUpper.fromArray(msg.arms.leftUpperQuat);
-      remoteLeftFore.fromArray(msg.arms.leftForeQuat);
-      remoteRightUpper.fromArray(msg.arms.rightUpperQuat);
-      remoteRightFore.fromArray(msg.arms.rightForeQuat);
-      remoteArmPose = {
-        leftUpperQuat: remoteLeftUpper,
-        leftForeQuat: remoteLeftFore,
-        rightUpperQuat: remoteRightUpper,
-        rightForeQuat: remoteRightFore,
-        idleBreathY: msg.arms.idleBreathY,
-        idleBreathPitch: msg.arms.idleBreathPitch,
-        talkBobY: msg.arms.talkBobY,
-        talkBobPitch: msg.arms.talkBobPitch,
-        leftTracked: msg.arms.leftTracked,
-        rightTracked: msg.arms.rightTracked,
-      };
-      remoteFaceGrid = msg.faceGrid;
-      remoteShowFaceOverlay = msg.showFaceOverlay;
-      if (msg.camPos && msg.camTarget) {
-        camera.position.set(...msg.camPos);
-        controls.target.set(...msg.camTarget);
-        controls.update();
+
+  enqueueOverlayTask(async () => {
+    const cfg = await ObsClient.fetchConfig();
+    obsRequireKeys = Boolean(cfg?.requireKeys);
+
+    let viewKey: string | undefined;
+    if (obsRequireKeys) {
+      const hashKey = parseHashParam('key');
+      if (!hashKey || !/^[0-9a-f]{32}$/.test(hashKey)) {
+        ui.showToast('Missing or invalid OBS link key', true);
+        try {
+          applySkin(await loadDefaultSkin(), false, true, true);
+        } catch {
+          // Keep procedural fallback
+        }
+        return;
       }
-    },
-    onBackgroundUpdated: (version, kind) => {
-      bgConfig = { ...bgConfig, type: kind };
-      bgController.setMediaUrl(`/api/background?v=${version}`, kind);
-      bgController.applyConfig(bgConfig);
-    },
-    onBackgroundCleared: () => {
-      bgController.dispose();
-      bgController.applyConfig(bgConfig);
-    },
-  });
-  obsClient.connect();
-  void ObsClient.fetchServerState().then((remote) => {
-    if (remote) {
-      void applyImportedState(remote, true);
-    } else {
-      void loadDefaultSkin().then((skin) => applySkin(skin, false, true, true)).catch(() => {});
+      viewKey = hashKey;
+      obsAuthKey = hashKey;
+    }
+
+    obsClient = new ObsClient(
+      'overlay',
+      {
+        onOpen: (isReconnect) => {
+          if (isReconnect) {
+            void ObsClient.fetchServerAppearance(obsAuthKey).then((appearance) => {
+              if (appearance) enqueueOverlayTask(() => applyRemoteAppearance(appearance));
+            });
+          }
+        },
+        onAuthRejected: () => {
+          ui.showToast('OBS link was reset or is invalid', true);
+        },
+        onRemoteState: (state) => {
+          enqueueOverlayTask(() => applyImportedState(state, true));
+        },
+        onRemoteAppearance: (appearance) => {
+          enqueueOverlayTask(() => applyRemoteAppearance(appearance));
+        },
+        onRemotePose: (msg: ObsPoseMessage) => {
+          remoteFacePose = msg.face;
+          remoteLeftUpper.fromArray(msg.arms.leftUpperQuat);
+          remoteLeftFore.fromArray(msg.arms.leftForeQuat);
+          remoteRightUpper.fromArray(msg.arms.rightUpperQuat);
+          remoteRightFore.fromArray(msg.arms.rightForeQuat);
+          remoteArmPose = {
+            leftUpperQuat: remoteLeftUpper,
+            leftForeQuat: remoteLeftFore,
+            rightUpperQuat: remoteRightUpper,
+            rightForeQuat: remoteRightFore,
+            idleBreathY: msg.arms.idleBreathY,
+            idleBreathPitch: msg.arms.idleBreathPitch,
+            talkBobY: msg.arms.talkBobY,
+            talkBobPitch: msg.arms.talkBobPitch,
+            leftTracked: msg.arms.leftTracked,
+            rightTracked: msg.arms.rightTracked,
+          };
+          remoteFaceGrid = msg.faceGrid;
+          remoteShowFaceOverlay = msg.showFaceOverlay;
+          if (msg.camPos && msg.camTarget) {
+            camera.position.set(...msg.camPos);
+            controls.target.set(...msg.camTarget);
+            controls.update();
+          }
+        },
+        onBackgroundUpdated: (version, kind) => {
+          bgConfig = { ...bgConfig, type: kind };
+          if (obsRequireKeys && obsAuthKey) {
+            void ObsClient.fetchServerBackground(obsAuthKey).then((bg) => {
+              if (bg) {
+                bgController.setFile(bg.file);
+                bgController.applyConfig(bgConfig);
+              }
+            });
+          } else {
+            bgController.setMediaUrl(`/api/background?v=${version}`, kind);
+            bgController.applyConfig(bgConfig);
+          }
+        },
+        onBackgroundCleared: () => {
+          bgController.dispose();
+          bgController.applyConfig(bgConfig);
+        },
+      },
+      obsRequireKeys ? { key: viewKey, requireKeys: true } : undefined,
+    );
+    obsClient.connect();
+
+    const [remoteState, remoteAppearance] = await Promise.all([
+      ObsClient.fetchServerState(obsAuthKey),
+      ObsClient.fetchServerAppearance(obsAuthKey),
+    ]);
+    if (remoteAppearance) {
+      await applyRemoteAppearance(remoteAppearance);
+    }
+    if (remoteState) {
+      await applyImportedState(remoteState, true);
+    } else if (!remoteAppearance) {
+      try {
+        applySkin(await loadDefaultSkin(), false, true, true);
+      } catch {
+        // Keep procedural fallback
+      }
     }
   });
 } else {
@@ -829,24 +1204,53 @@ if (isOverlayMode) {
     void refreshDevices();
   });
 
-  // Probe local OBS server; hide OBS section on static/hosted builds
-  void ObsClient.probeServer().then((available) => {
-    if (!available) return;
-    const overlayUrl = `${window.location.origin}/overlay`;
-    studioGui?.showObsSection(overlayUrl);
-    obsClient = new ObsClient('control', {
-      onOverlayCount: (count) => {
-        connectedOverlays = count;
-        studioGui?.setOverlayCount(count);
-        if (count > 0) void obsClient?.pushState(collectCurrentState());
-      },
+  // Check for owner backup key in URL fragment (#owner=...) and scrub from address bar
+  let restoredFromOwnerBackup = false;
+  const ownerFromHash = parseHashParam('owner');
+  if (ownerFromHash && /^[A-Za-z0-9_-]{32,128}$/.test(ownerFromHash)) {
+    const existing = loadRoomKeys();
+    saveRoomKeys({
+      ownerKey: ownerFromHash,
+      viewKey: existing?.ownerKey === ownerFromHash ? existing.viewKey : null,
     });
-    obsClient.connect();
-    void obsClient.pushState(collectCurrentState());
-  });
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    restoredFromOwnerBackup = true;
+  }
+
+  const serverConfigPromise: Promise<ServerConfig | null> = ObsClient.fetchConfig();
 
   // Restore saved custom skin (or load built-in default PNG skin) & IndexedDB background media on startup
-  void (async () => {
+  const needsServerSkinFallback =
+    (!hasLocalSavedState ||
+      (Boolean(initialSaved.skinLabel) &&
+        initialSaved.skinLabel !== 'Default' &&
+        initialSaved.skinLabel !== 'Placeholder')) &&
+    !initialSaved.skinDataUrl;
+
+  startupSkinPromise = (async () => {
+    const cfg = await serverConfigPromise;
+    const savedKeys = cfg?.requireKeys ? loadRoomKeys() : null;
+
+    if (cfg?.requireKeys && restoredFromOwnerBackup && savedKeys) {
+      obsRequireKeys = true;
+      obsAuthKey = savedKeys.ownerKey;
+      const [remoteApp, remoteState] = await Promise.all([
+        ObsClient.fetchServerAppearance(savedKeys.ownerKey),
+        ObsClient.fetchServerState(savedKeys.ownerKey),
+      ]);
+      if (remoteApp) {
+        await applyRemoteAppearance(remoteApp);
+        faceEditor.render();
+      }
+      if (remoteState) {
+        await applyImportedState(remoteState, true);
+        studioGui?.syncAll(collectCurrentState());
+        saveStateToStorage(collectCurrentState());
+        updateStatusPill();
+      }
+      if (remoteApp || remoteState) return;
+    }
+
     if (initialSaved.skinDataUrl) {
       try {
         const restored = await loadSkinFromDataUrl(
@@ -854,20 +1258,28 @@ if (isOverlayMode) {
           initialSaved.skinLabel ?? 'Saved Skin',
         );
         applySkin(restored, true, false, true);
+        return;
       } catch {
-        try {
-          applySkin(await loadDefaultSkin(), Boolean(initialSaved.faces), true, true);
-        } catch {
-          // Keep procedural fallback
-        }
+        // Fall through to default skin
       }
-    } else {
-      try {
-        applySkin(await loadDefaultSkin(), Boolean(initialSaved.faces), true, true);
-      } catch {
-        // Keep procedural fallback
+    } else if (needsServerSkinFallback && (!cfg?.requireKeys || savedKeys)) {
+      const serverApp = await ObsClient.fetchServerAppearance(savedKeys?.ownerKey);
+      if (serverApp && serverApp.skinKind === 'custom' && serverApp.skinDataUrl) {
+        await applyRemoteAppearance(serverApp);
+        faceEditor.render();
+        updateStatusPill();
+        saveStateToStorage(collectCurrentState());
+        return;
       }
     }
+    try {
+      applySkin(await loadDefaultSkin(), Boolean(initialSaved.faces), true, true);
+    } catch {
+      // Keep procedural fallback
+    }
+  })();
+
+  void (async () => {
     if ((bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
       try {
         const media = await loadBackgroundBlob();
@@ -883,6 +1295,104 @@ if (isOverlayMode) {
       }
     }
   })();
+
+  const isLocalHost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  let probeAttempts = 0;
+
+  connectControlObsClient = (ownerKey?: string, pushLocalBg = false): void => {
+    obsClient?.dispose();
+    obsAuthKey = ownerKey;
+    obsClient = new ObsClient(
+      'control',
+      {
+        onOpen: (isReconnect) => {
+          if (!isReconnect) return;
+          void startupSkinPromise.then(() => {
+            pushAppearanceNow();
+            void obsClient?.pushState(collectCurrentState());
+          });
+        },
+        onAuthRejected: () => {
+          clearRoomKeys();
+          obsClient?.dispose();
+          obsClient = null;
+          obsAuthKey = undefined;
+          studioGui?.setObsRoomState({ requireKeys: true, hasRoom: false, overlayUrl: '' });
+          ui.showToast('Room key invalid — click Create OBS link for a new room', true);
+        },
+        onOverlayCount: (count) => {
+          connectedOverlays = count;
+          studioGui?.setOverlayCount(count);
+          if (count > 0) {
+            void startupSkinPromise.then(() => {
+              pushAppearanceNow();
+              void obsClient?.pushState(collectCurrentState());
+            });
+          }
+        },
+      },
+      ownerKey ? { key: ownerKey, requireKeys: true } : undefined,
+    );
+    obsClient.connect();
+    void startupSkinPromise.then(async () => {
+      pushAppearanceNow();
+      await obsClient?.pushState(collectCurrentState());
+      if (pushLocalBg && (bgConfig.type === 'image' || bgConfig.type === 'video') && !bgConfig.url) {
+        const media = await loadBackgroundBlob().catch(() => null);
+        if (media) {
+          const file = new File([media.blob], media.name, { type: media.blob.type });
+          await obsClient?.pushBackgroundFile(file, media.kind);
+        }
+      }
+    });
+  };
+
+  const applyServerConfig = (cfg: ServerConfig): void => {
+    obsRequireKeys = cfg.requireKeys;
+    if (!cfg.requireKeys) {
+      studioGui?.setObsRoomState({
+        requireKeys: false,
+        hasRoom: true,
+        overlayUrl: `${window.location.origin}/overlay`,
+      });
+      connectControlObsClient?.(undefined);
+      return;
+    }
+
+    const keys = loadRoomKeys();
+    if (!keys) {
+      studioGui?.setObsRoomState({ requireKeys: true, hasRoom: false, overlayUrl: '' });
+      return;
+    }
+
+    const overlayUrl = keys.viewKey
+      ? `${window.location.origin}/overlay#key=${keys.viewKey}`
+      : 'Click Reset link to generate OBS link';
+    studioGui?.setObsRoomState({ requireKeys: true, hasRoom: true, overlayUrl });
+    if (!restoredFromOwnerBackup) {
+      connectControlObsClient?.(keys.ownerKey);
+    } else {
+      // Wait for backup state/appearance restore before connecting WS
+      void startupSkinPromise.then(() => {
+        connectControlObsClient?.(keys.ownerKey);
+      });
+    }
+  };
+
+  const probeObsServer = (firstCfgPromise?: Promise<ServerConfig | null>): void => {
+    const p = firstCfgPromise ?? ObsClient.fetchConfig();
+    void p.then((cfg) => {
+      if (cfg) {
+        applyServerConfig(cfg);
+        return;
+      }
+      if (isLocalHost && probeAttempts < 5) {
+        probeAttempts++;
+        window.setTimeout(() => probeObsServer(), 1500);
+      }
+    });
+  };
+  probeObsServer(serverConfigPromise);
 
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
@@ -988,26 +1498,45 @@ function animate(now = performance.now()): void {
 
   let faceMs = 0;
   let poseMs = 0;
+  let handMs = 0;
   let faceAvail = false;
 
   if (webcam.isActive() && workerTracker) {
     camFrameCounter++;
-    const runPose = armConfig.enabled && camFrameCounter % Math.max(1, perfConfig.armEveryNFrames) === 0;
-    workerTracker.pump(webcamVideo, now, runPose);
+    const frameInterval = Math.max(1, perfConfig.armEveryNFrames);
+    const runPose = armConfig.enabled && camFrameCounter % frameInterval === 0;
+    const runHand = armConfig.enabled && armConfig.handTracking && camFrameCounter % frameInterval === 0;
+    workerTracker.pump(webcamVideo, now, runPose, runHand);
 
     const res = workerTracker.consumeResult();
     if (res) {
       faceMs = res.faceMs;
       poseMs = res.poseMs;
+      handMs = res.handMs ?? 0;
       if (res.poseLandmarks !== undefined) latestPoseLandmarks = res.poseLandmarks;
       if (res.poseWorldLandmarks !== undefined) latestPoseWorldLandmarks = res.poseWorldLandmarks;
+      if (res.handDetections !== undefined) {
+        latestHandDetections = armConfig.handTracking ? res.handDetections : undefined;
+      }
 
       if (res.faceSample) {
         latestRawSample = res.faceSample;
-        preview.draw(res.faceLandmarks, trackingConfig.previewOverlay, latestPoseLandmarks);
+        preview.draw(
+          res.faceLandmarks,
+          trackingConfig.previewOverlay,
+          latestPoseLandmarks,
+          res.timestamp,
+          armConfig.enabled && armConfig.handTracking ? latestHandDetections : undefined,
+        );
 
-        const { pose, status } = pipeline.step(res.faceSample, dt, trackingConfig);
-        latestFacePose = pose;
+        const sampleDtSec =
+          lastFaceTimestampMs > 0 && res.timestamp > lastFaceTimestampMs
+            ? Math.max(1e-3, Math.min(0.1, (res.timestamp - lastFaceTimestampMs) / 1000))
+            : Math.max(1e-3, Math.min(0.1, 1 / Math.max(1, perfConfig.cameraFps)));
+        lastFaceTimestampMs = res.timestamp;
+
+        const { pose, status } = pipeline.step(res.faceSample, sampleDtSec, trackingConfig);
+        targetFacePose = pose;
         lastBlinkLeft = pose.blinkLeft;
         lastBlinkRight = pose.blinkRight;
 
@@ -1026,6 +1555,22 @@ function animate(now = performance.now()): void {
         }
       }
     }
+
+    const poseAlpha = 1 - Math.exp(-30 * dt);
+    latestFacePose = {
+      headYaw: latestFacePose.headYaw + (targetFacePose.headYaw - latestFacePose.headYaw) * poseAlpha,
+      headPitch: latestFacePose.headPitch + (targetFacePose.headPitch - latestFacePose.headPitch) * poseAlpha,
+      headRoll: latestFacePose.headRoll + (targetFacePose.headRoll - latestFacePose.headRoll) * poseAlpha,
+      bodyYaw: latestFacePose.bodyYaw + (targetFacePose.bodyYaw - latestFacePose.bodyYaw) * poseAlpha,
+      bodyPitch: latestFacePose.bodyPitch + (targetFacePose.bodyPitch - latestFacePose.bodyPitch) * poseAlpha,
+      bodyRoll: latestFacePose.bodyRoll + (targetFacePose.bodyRoll - latestFacePose.bodyRoll) * poseAlpha,
+      leanX: latestFacePose.leanX + (targetFacePose.leanX - latestFacePose.leanX) * poseAlpha,
+      leanY: latestFacePose.leanY + (targetFacePose.leanY - latestFacePose.leanY) * poseAlpha,
+      leanZ: latestFacePose.leanZ + (targetFacePose.leanZ - latestFacePose.leanZ) * poseAlpha,
+      blinkLeft: targetFacePose.blinkLeft,
+      blinkRight: targetFacePose.blinkRight,
+    };
+
     faceAvail = Boolean(latestRawSample?.hasFace);
   }
 
@@ -1055,6 +1600,7 @@ function animate(now = performance.now()): void {
     trackingConfig.mirror,
     mouthRes.mouthState === 'normal' ? 0 : mouthRes.level,
     armConfig,
+    armConfig.enabled && armConfig.handTracking && webcam.isActive() ? latestHandDetections : undefined,
   );
 
   const composedFace = composeFace8x8(
@@ -1106,9 +1652,10 @@ function animate(now = performance.now()): void {
   const renderMs = performance.now() - tr0;
   const totalMs = performance.now() - tStart;
 
-  const sample = perfMonitor.record(now, totalMs, faceMs, poseMs, renderMs);
+  const handActive = armConfig.enabled && armConfig.handTracking && webcam.isActive();
+  const sample = perfMonitor.record(now, totalMs, faceMs, poseMs, renderMs, handMs, handActive, webcam.isActive());
   if (sample && perfConfig.showReadout) {
-    ui.updatePerfReadout(sample, webcam.isActive());
+    ui.updatePerfReadout(sample, webcam.isActive(), handActive);
   }
 }
 animate();

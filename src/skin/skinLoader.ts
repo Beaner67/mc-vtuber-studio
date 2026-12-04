@@ -218,14 +218,18 @@ export async function loadDefaultSkin(): Promise<ParsedSkin> {
   return skinFromCanvas(canvas, 'Default');
 }
 
-export async function loadSkinFromDataUrl(dataUrl: string, label: string): Promise<ParsedSkin> {
+export async function loadSkinFromDataUrl(
+  dataUrl: string,
+  label: string,
+  slimOverride?: boolean,
+): Promise<ParsedSkin> {
   const canvas = await fetchImageCanvas(dataUrl);
-  return skinFromCanvas(canvas, label);
+  return skinFromCanvas(canvas, label, slimOverride);
 }
 
-export function skinToDataUrl(skin: ParsedSkin): string | null {
+export function skinToDataUrl(skin: ParsedSkin, maxWidth = 256): string | null {
   try {
-    if (skin.width > 256) return null;
+    if (skin.width > maxWidth) return null;
     return skin.canvas.toDataURL('image/png');
   } catch {
     return null;

@@ -1,6 +1,11 @@
-import type { FaceLandmarker, FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
+import type {
+  FaceLandmarker,
+  FilesetResolver,
+  HandLandmarker,
+  PoseLandmarker,
+} from '@mediapipe/tasks-vision';
 import type { RawFaceSample } from './math';
-import type { PoseLandmarkPoint, PoseModelComplexity } from './poseMath';
+import type { HandDetectionInput, PoseLandmarkPoint, PoseModelComplexity } from './poseMath';
 
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm';
 const FACE_MODEL_URL =
@@ -9,6 +14,8 @@ const POSE_MODEL_URLS: Record<PoseModelComplexity, string> = {
   lite: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
   full: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
 };
+const HAND_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 export interface ConnectionPair {
   start: number;
@@ -28,22 +35,28 @@ export interface FaceConnectionSets {
 export type WorkerInMessage =
   | { type: 'init-face' }
   | { type: 'init-pose'; complexity: PoseModelComplexity }
-  | { type: 'frame'; bitmap: ImageBitmap; timestamp: number; runPose: boolean }
+  | { type: 'init-hand' }
+  | { type: 'frame'; bitmap: ImageBitmap; timestamp: number; runPose: boolean; runHand: boolean }
   | { type: 'dispose-pose' }
+  | { type: 'dispose-hand' }
   | { type: 'dispose' };
 
 export type WorkerOutMessage =
   | { type: 'face-ready'; connections: FaceConnectionSets }
   | { type: 'pose-ready'; complexity: PoseModelComplexity }
+  | { type: 'hand-ready'; connections: ConnectionPair[] }
   | { type: 'error'; message: string }
   | {
       type: 'result';
+      timestamp: number;
       faceSample?: RawFaceSample;
       faceLandmarks?: { x: number; y: number }[];
       poseLandmarks?: PoseLandmarkPoint[];
       poseWorldLandmarks?: PoseLandmarkPoint[];
+      handDetections?: HandDetectionInput[];
       faceMs: number;
       poseMs: number;
+      handMs: number;
     };
 
 let visionModulePromise: Promise<typeof import('@mediapipe/tasks-vision')> | null = null;
@@ -52,6 +65,12 @@ let cachedModuleFactory: unknown = null;
 let faceLandmarker: FaceLandmarker | null = null;
 let poseLandmarker: PoseLandmarker | null = null;
 let poseComplexity: PoseModelComplexity | null = null;
+let handLandmarker: HandLandmarker | null = null;
+let initQueue: Promise<void> = Promise.resolve();
+
+function enqueueInit(task: () => Promise<void>): void {
+  initQueue = initQueue.then(task).catch(() => {});
+}
 
 function getVision() {
   if (!visionModulePromise) {
@@ -187,14 +206,42 @@ async function initPose(complexity: PoseModelComplexity): Promise<void> {
   }
 }
 
-function handleFrame(bitmap: ImageBitmap, timestamp: number, runPose: boolean): void {
+async function initHand(): Promise<void> {
+  try {
+    const vision = await getVision();
+    if (!handLandmarker) {
+      const fileset = await getFileset();
+      try {
+        handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
+          runningMode: 'VIDEO',
+          numHands: 2,
+        });
+      } catch {
+        await getFileset();
+        handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
+          runningMode: 'VIDEO',
+          numHands: 2,
+        });
+      }
+    }
+    post({ type: 'hand-ready', connections: vision.HandLandmarker.HAND_CONNECTIONS });
+  } catch (err) {
+    post({ type: 'error', message: err instanceof Error ? err.message : 'Hand model init failed' });
+  }
+}
+
+function handleFrame(bitmap: ImageBitmap, timestamp: number, runPose: boolean, runHand: boolean): void {
   try {
     let faceMs = 0;
     let poseMs = 0;
+    let handMs = 0;
     let faceSample: RawFaceSample | undefined;
     let faceLandmarks: { x: number; y: number }[] | undefined;
     let poseLandmarks: PoseLandmarkPoint[] | undefined;
     let poseWorldLandmarks: PoseLandmarkPoint[] | undefined;
+    let handDetections: HandDetectionInput[] | undefined;
 
     if (faceLandmarker) {
       const tf0 = performance.now();
@@ -257,14 +304,38 @@ function handleFrame(bitmap: ImageBitmap, timestamp: number, runPose: boolean): 
       poseWorldLandmarks = pRes.worldLandmarks?.[0];
     }
 
+    if (runHand && handLandmarker) {
+      const th0 = performance.now();
+      const hRes = handLandmarker.detectForVideo(bitmap, timestamp);
+      handMs = performance.now() - th0;
+      const count = hRes.landmarks?.length ?? 0;
+      handDetections = [];
+      for (let i = 0; i < count; i++) {
+        const lms = hRes.landmarks[i];
+        const wlms = hRes.worldLandmarks?.[i];
+        if (!lms || lms.length < 21 || !wlms || wlms.length < 21) continue;
+        const cat = hRes.handedness?.[i]?.[0] ?? hRes.handednesses?.[i]?.[0];
+        const handedness = cat?.categoryName === 'Left' ? 'Left' : 'Right';
+        handDetections.push({
+          landmarks: lms.map((p) => ({ x: p.x, y: p.y, z: p.z })),
+          worldLandmarks: wlms.map((p) => ({ x: p.x, y: p.y, z: p.z })),
+          handedness,
+          score: cat?.score ?? 1,
+        });
+      }
+    }
+
     post({
       type: 'result',
+      timestamp,
       faceSample,
       faceLandmarks,
       poseLandmarks,
       poseWorldLandmarks,
+      handDetections,
       faceMs,
       poseMs,
+      handMs,
     });
   } finally {
     bitmap.close();
@@ -275,20 +346,27 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
   self.onmessage = (e: MessageEvent<WorkerInMessage>) => {
     const msg = e.data;
     if (msg.type === 'init-face') {
-      void initFace();
+      enqueueInit(() => initFace());
     } else if (msg.type === 'init-pose') {
-      void initPose(msg.complexity);
+      enqueueInit(() => initPose(msg.complexity));
+    } else if (msg.type === 'init-hand') {
+      enqueueInit(() => initHand());
     } else if (msg.type === 'frame') {
-      handleFrame(msg.bitmap, msg.timestamp, msg.runPose);
+      handleFrame(msg.bitmap, msg.timestamp, msg.runPose, msg.runHand);
     } else if (msg.type === 'dispose-pose') {
       poseLandmarker?.close();
       poseLandmarker = null;
       poseComplexity = null;
+    } else if (msg.type === 'dispose-hand') {
+      handLandmarker?.close();
+      handLandmarker = null;
     } else if (msg.type === 'dispose') {
       faceLandmarker?.close();
       poseLandmarker?.close();
+      handLandmarker?.close();
       faceLandmarker = null;
       poseLandmarker = null;
+      handLandmarker = null;
       poseComplexity = null;
     }
   };

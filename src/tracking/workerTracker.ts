@@ -1,31 +1,44 @@
 import type { RawFaceSample } from './math';
-import type { PoseLandmarkPoint, PoseModelComplexity } from './poseMath';
+import type { HandDetectionInput, PoseLandmarkPoint, PoseModelComplexity } from './poseMath';
 import type {
+  ConnectionPair,
   FaceConnectionSets,
   WorkerInMessage,
   WorkerOutMessage,
 } from './tracking.worker';
 
 export interface WorkerFrameResult {
+  timestamp: number;
   faceSample?: RawFaceSample;
   faceLandmarks?: { x: number; y: number }[];
   poseLandmarks?: PoseLandmarkPoint[];
   poseWorldLandmarks?: PoseLandmarkPoint[];
+  handDetections?: HandDetectionInput[];
   faceMs: number;
   poseMs: number;
+  handMs: number;
 }
 
 export class WorkerTrackerClient {
   private worker: Worker | null = null;
   private inFlight = false;
   private lastVideoTime = -1;
+  private observedVideo: HTMLVideoElement | null = null;
+  private rvfcHandle = 0;
+  private latestPresentedFrames = -1;
+  private lastProcessedPresentedFrames = -1;
+  private latestVideoTimestampMs = 0;
+  private lastSentTimestampMs = 0;
   private connections: FaceConnectionSets | null = null;
+  private handConnections: ConnectionPair[] | null = null;
   private latestResult: WorkerFrameResult | null = null;
   private hasNewResult = false;
   private pendingFaceResolve: ((c: FaceConnectionSets) => void) | null = null;
   private pendingFaceReject: ((err: Error) => void) | null = null;
   private pendingPoseResolve: (() => void) | null = null;
   private pendingPoseReject: ((err: Error) => void) | null = null;
+  private pendingHandResolve: ((c: ConnectionPair[]) => void) | null = null;
+  private pendingHandReject: ((err: Error) => void) | null = null;
 
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
@@ -41,14 +54,22 @@ export class WorkerTrackerClient {
         this.pendingPoseResolve?.();
         this.pendingPoseResolve = null;
         this.pendingPoseReject = null;
+      } else if (msg.type === 'hand-ready') {
+        this.handConnections = msg.connections;
+        this.pendingHandResolve?.(msg.connections);
+        this.pendingHandResolve = null;
+        this.pendingHandReject = null;
       } else if (msg.type === 'error') {
         const err = new Error(msg.message);
         this.pendingFaceReject?.(err);
         this.pendingPoseReject?.(err);
+        this.pendingHandReject?.(err);
         this.pendingFaceResolve = null;
         this.pendingFaceReject = null;
         this.pendingPoseResolve = null;
         this.pendingPoseReject = null;
+        this.pendingHandResolve = null;
+        this.pendingHandReject = null;
         this.inFlight = false;
       } else if (msg.type === 'result') {
         this.inFlight = false;
@@ -60,10 +81,13 @@ export class WorkerTrackerClient {
       const err = new Error(ev.message || 'Tracking worker crashed');
       this.pendingFaceReject?.(err);
       this.pendingPoseReject?.(err);
+      this.pendingHandReject?.(err);
       this.pendingFaceResolve = null;
       this.pendingFaceReject = null;
       this.pendingPoseResolve = null;
       this.pendingPoseReject = null;
+      this.pendingHandResolve = null;
+      this.pendingHandReject = null;
       this.inFlight = false;
     };
     this.worker = worker;
@@ -93,10 +117,75 @@ export class WorkerTrackerClient {
     });
   }
 
-  pump(video: HTMLVideoElement, nowMs: number, runPose: boolean): void {
+  initHand(): Promise<ConnectionPair[]> {
+    const worker = this.ensureWorker();
+    if (this.handConnections) return Promise.resolve(this.handConnections);
+    return new Promise((resolve, reject) => {
+      this.pendingHandResolve = resolve;
+      this.pendingHandReject = reject;
+      worker.postMessage({ type: 'init-hand' } satisfies WorkerInMessage);
+    });
+  }
+
+  disposeHand(): void {
+    this.handConnections = null;
+    this.worker?.postMessage({ type: 'dispose-hand' } satisfies WorkerInMessage);
+  }
+
+  private stopVideoFrameWatch(): void {
+    if (
+      this.observedVideo &&
+      this.rvfcHandle &&
+      typeof this.observedVideo.cancelVideoFrameCallback === 'function'
+    ) {
+      this.observedVideo.cancelVideoFrameCallback(this.rvfcHandle);
+    }
+    this.observedVideo = null;
+    this.rvfcHandle = 0;
+    this.latestPresentedFrames = -1;
+    this.lastProcessedPresentedFrames = -1;
+    this.latestVideoTimestampMs = 0;
+  }
+
+  private ensureVideoFrameWatch(video: HTMLVideoElement): boolean {
+    if (typeof video.requestVideoFrameCallback !== 'function') {
+      return false;
+    }
+    if (this.observedVideo === video) return true;
+
+    this.stopVideoFrameWatch();
+    this.observedVideo = video;
+
+    const onVideoFrame = (now: number, metadata: VideoFrameCallbackMetadata) => {
+      if (this.observedVideo !== video) return;
+      this.latestPresentedFrames = metadata.presentedFrames;
+      this.latestVideoTimestampMs = metadata.presentationTime > 0 ? metadata.presentationTime : now;
+      this.rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+    };
+    this.rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+    return true;
+  }
+
+  pump(video: HTMLVideoElement, nowMs: number, runPose: boolean, runHand = false): void {
     if (!this.worker || this.inFlight || video.readyState < 2) return;
-    if (video.currentTime === this.lastVideoTime) return;
-    this.lastVideoTime = video.currentTime;
+
+    let frameTimestampMs = nowMs;
+    if (this.ensureVideoFrameWatch(video)) {
+      if (
+        this.latestPresentedFrames < 0 ||
+        this.latestPresentedFrames === this.lastProcessedPresentedFrames
+      ) {
+        return;
+      }
+      this.lastProcessedPresentedFrames = this.latestPresentedFrames;
+      frameTimestampMs = this.latestVideoTimestampMs > 0 ? this.latestVideoTimestampMs : nowMs;
+    } else {
+      if (video.currentTime === this.lastVideoTime) return;
+      this.lastVideoTime = video.currentTime;
+    }
+
+    const safeTimestamp = Math.max(this.lastSentTimestampMs + 0.001, frameTimestampMs);
+    this.lastSentTimestampMs = safeTimestamp;
     this.inFlight = true;
 
     createImageBitmap(video)
@@ -107,7 +196,7 @@ export class WorkerTrackerClient {
           return;
         }
         this.worker.postMessage(
-          { type: 'frame', bitmap, timestamp: nowMs, runPose } satisfies WorkerInMessage,
+          { type: 'frame', bitmap, timestamp: safeTimestamp, runPose, runHand } satisfies WorkerInMessage,
           [bitmap],
         );
       })
@@ -123,6 +212,7 @@ export class WorkerTrackerClient {
   }
 
   resetState(): void {
+    this.stopVideoFrameWatch();
     this.inFlight = false;
     this.lastVideoTime = -1;
     this.hasNewResult = false;
@@ -131,11 +221,13 @@ export class WorkerTrackerClient {
 
   dispose(): void {
     this.resetState();
+    this.lastSentTimestampMs = 0;
     if (this.worker) {
       this.worker.postMessage({ type: 'dispose' } satisfies WorkerInMessage);
       this.worker.terminate();
       this.worker = null;
     }
     this.connections = null;
+    this.handConnections = null;
   }
 }

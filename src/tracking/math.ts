@@ -269,8 +269,8 @@ export class TrackingPipeline {
     this.pendingSpikeCount = 0;
     this.lastAccepted = { ...raw };
 
-    // Map smoothing [0..0.95] -> OneEuro minCutoff [8..0.5 Hz]
-    const cutoff = 8.0 - clamp(cfg.smoothing, 0, 0.98) * 7.6;
+    // Map smoothing [0..1] -> OneEuro minCutoff (6 * 0.05^smoothing, ~1.34 Hz at 0.5)
+    const cutoff = 6 * Math.pow(0.05, clamp(cfg.smoothing, 0, 1));
     this.yawFilter.setMinCutoff(cutoff);
     this.pitchFilter.setMinCutoff(cutoff);
     this.rollFilter.setMinCutoff(cutoff);

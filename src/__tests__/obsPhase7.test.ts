@@ -127,4 +127,127 @@ describe('Phase 7: OBS Local Server & Security', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('persists skin, arm type, and painted faces across overlay reconnects and server restarts', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcvtuber-obs-restart-'));
+    const distDir = path.join(tmpDir, 'dist');
+    const dataDir = path.join(tmpDir, 'data');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body>OK</body></html>');
+
+    const mkFace = (hex: string) => Array.from({ length: 64 }, () => hex);
+    const realSkinB64 = fs
+      .readFileSync(path.resolve(__dirname, '../assets/default-skin.png'))
+      .toString('base64');
+    const appearance1 = {
+      skinDataUrl: `data:image/png;base64,${realSkinB64}`,
+      skinKind: 'custom',
+      skinLabel: 'Notch',
+      armMode: 'slim',
+      detectedSlim: true,
+      faces: {
+        normal: mkFace('#112233'),
+        closed: mkFace('#223344'),
+        talking: mkFace('#334455'),
+        loud: mkFace('#445566'),
+      },
+      facesCustomized: true,
+      updatedAt: 1000,
+    };
+
+    const obs1 = createObsServer({ port: 0, distDir, dataDir });
+    const port1 = await obs1.start();
+
+    try {
+      // Connect overlay while open
+      const overlay1 = new WebSocket(`ws://127.0.0.1:${port1}/ws?role=overlay`, {
+        headers: { Origin: `http://localhost:${port1}` },
+      });
+      await new Promise((r) => overlay1.once('open', r));
+
+      const livePush = new Promise<any>((resolve) => {
+        overlay1.on('message', (d) => {
+          const m = JSON.parse(d.toString());
+          if (m.type === 'appearance') resolve(m.appearance);
+        });
+      });
+
+      // Push skin + armMode + painted faces while OBS overlay is open
+      const postRes = await fetch(`http://127.0.0.1:${port1}/api/appearance`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: `http://localhost:${port1}` },
+        body: JSON.stringify(appearance1),
+      });
+      expect(postRes.status).toBe(200);
+      expect(await livePush).toEqual(appearance1);
+
+      // Update painted faces + armMode -> overlay receives immediate update
+      const appearance2 = {
+        ...appearance1,
+        armMode: 'classic',
+        faces: { ...appearance1.faces, normal: mkFace('#abcdef') },
+        updatedAt: 2000,
+      };
+      const livePush2 = new Promise<any>((resolve) => {
+        overlay1.on('message', (d) => {
+          const m = JSON.parse(d.toString());
+          if (m.type === 'appearance' && m.appearance.updatedAt === 2000) resolve(m.appearance);
+        });
+      });
+      const postRes2 = await fetch(`http://127.0.0.1:${port1}/api/appearance`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: `http://localhost:${port1}` },
+        body: JSON.stringify(appearance2),
+      });
+      expect(postRes2.status).toBe(200);
+      expect(await livePush2).toEqual(appearance2);
+
+      // Simulate overlay reconnect before server restart
+      overlay1.close();
+      const overlayReconnected = new WebSocket(`ws://127.0.0.1:${port1}/ws?role=overlay`, {
+        headers: { Origin: `http://localhost:${port1}` },
+      });
+      const onReconnectMsg = new Promise<any>((resolve) => {
+        overlayReconnected.on('message', (d) => {
+          const m = JSON.parse(d.toString());
+          if (m.type === 'appearance') resolve(m.appearance);
+        });
+      });
+      expect(await onReconnectMsg).toEqual(appearance2);
+      overlayReconnected.close();
+    } finally {
+      await obs1.close();
+    }
+
+    // Restart server against same dataDir and reconnect OBS overlay (with no control open)
+    const obs2 = createObsServer({ port: 0, distDir, dataDir });
+    const port2 = await obs2.start();
+    try {
+      const httpRes = await fetch(`http://127.0.0.1:${port2}/api/appearance`);
+      expect(httpRes.status).toBe(200);
+      const httpJson = (await httpRes.json()) as { appearance: any };
+      expect(httpJson.appearance.skinLabel).toBe('Notch');
+      expect(httpJson.appearance.armMode).toBe('classic');
+      expect(httpJson.appearance.faces.normal[0]).toBe('#abcdef');
+
+      const overlayAfterRestart = new WebSocket(`ws://127.0.0.1:${port2}/ws?role=overlay`, {
+        headers: { Origin: `http://localhost:${port2}` },
+      });
+      const restartMsg = new Promise<any>((resolve) => {
+        overlayAfterRestart.on('message', (d) => {
+          const m = JSON.parse(d.toString());
+          if (m.type === 'appearance') resolve(m.appearance);
+        });
+      });
+      const received = await restartMsg;
+      expect(received.skinLabel).toBe('Notch');
+      expect(received.skinDataUrl).toBe(appearance1.skinDataUrl);
+      expect(received.armMode).toBe('classic');
+      expect(received.faces.normal[0]).toBe('#abcdef');
+      overlayAfterRestart.close();
+    } finally {
+      await obs2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

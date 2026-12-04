@@ -44,9 +44,12 @@ export class UiOverlay {
     this.perfEl.hidden = this.uiHidden || !this.perfShouldShow;
   }
 
-  updatePerfReadout(sample: PerfSample, trackingActive: boolean): void {
+  updatePerfReadout(sample: PerfSample, trackingActive: boolean, handTrackingActive = false): void {
     if (trackingActive) {
-      this.perfEl.textContent = `${sample.fps} FPS • ${sample.frameMs.toFixed(1)}ms (face ${sample.faceMs.toFixed(1)} • pose ${sample.poseMs.toFixed(1)} • gpu ${sample.renderMs.toFixed(1)})`;
+      const handStr = handTrackingActive
+        ? ` • hand ${sample.handMs.toFixed(1)} (-${sample.fpsCost} FPS)`
+        : '';
+      this.perfEl.textContent = `${sample.fps} FPS • ${sample.frameMs.toFixed(1)}ms (face ${sample.faceMs.toFixed(1)} • pose ${sample.poseMs.toFixed(1)}${handStr} • gpu ${sample.renderMs.toFixed(1)})`;
     } else {
       this.perfEl.textContent = `${sample.fps} FPS • ${sample.frameMs.toFixed(1)}ms (render ${sample.renderMs.toFixed(1)})`;
     }

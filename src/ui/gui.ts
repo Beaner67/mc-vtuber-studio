@@ -41,7 +41,10 @@ export interface GuiCallbacks {
   onExportSettings: () => void;
   onImportSettingsClick: () => void;
   onResetAll: () => void;
+  onCreateObsLink: () => Promise<void>;
   onCopyOverlayUrl: (url: string) => void;
+  onResetObsLink: () => Promise<void>;
+  onCopyOwnerBackupLink: () => void;
   onToggleUi: () => void;
 }
 
@@ -80,7 +83,14 @@ export function createStudioGui(
     importSettings: () => callbacks.onImportSettingsClick(),
     resetAll: () => callbacks.onResetAll(),
     overlayUrl: `${window.location.origin}/overlay`,
+    createObsLink: () => {
+      void callbacks.onCreateObsLink();
+    },
     copyOverlayUrl: () => callbacks.onCopyOverlayUrl(state.overlayUrl),
+    resetObsLink: () => {
+      void callbacks.onResetObsLink();
+    },
+    copyOwnerBackupLink: () => callbacks.onCopyOwnerBackupLink(),
     toggleUi: () => callbacks.onToggleUi(),
     overlayCountText: '0 connected',
     ...initial.model,
@@ -143,6 +153,7 @@ export function createStudioGui(
     callbacks.onArmConfigChange({
       enabled: state.enabled,
       poseModel: state.poseModel as PoseModelComplexity,
+      handTracking: state.handTracking,
       depthAmount: state.depthAmount,
       armSmoothing: state.armSmoothing,
       visibilityThreshold: state.visibilityThreshold,
@@ -313,6 +324,7 @@ export function createStudioGui(
   // Phase 4: Arms & Idle Animation
   const armsFolder = gui.addFolder('Arms & Pose');
   armsFolder.add(state, 'enabled').name('Track Arms').onChange(emitArms);
+  armsFolder.add(state, 'handTracking').name('Hand Tracking').onChange(emitArms);
   armsFolder.add(state, 'poseModel', ['lite', 'full']).name('Pose Model').onChange(emitArms);
   armsFolder.add(state, 'depthAmount', 0, 2.0, 0.05).name('Depth Amount').onChange(emitArms);
   armsFolder.add(state, 'armSmoothing', 0, 0.95, 0.05).name('Arm Smoothing').onChange(emitArms);
@@ -417,10 +429,13 @@ export function createStudioGui(
   saveFolder.add(state, 'resetAll').name('Reset All Settings');
   saveFolder.close();
 
-  // Phase 7: OBS Local Server Overlay (hidden automatically on hosted builds without server)
+  // Phase 7 / Task 3: OBS Overlay (hidden automatically on hosted builds without server)
   const obsFolder = gui.addFolder('OBS Overlay');
-  const overlayUrlCtrl = obsFolder.add(state, 'overlayUrl').name('Overlay URL').disable();
-  obsFolder.add(state, 'copyOverlayUrl').name('Copy Overlay URL');
+  const createObsBtn = obsFolder.add(state, 'createObsLink').name('Create OBS link');
+  const overlayUrlCtrl = obsFolder.add(state, 'overlayUrl').name('OBS link').disable();
+  const copyObsBtn = obsFolder.add(state, 'copyOverlayUrl').name('Copy OBS link');
+  const resetObsBtn = obsFolder.add(state, 'resetObsLink').name('Reset link');
+  const copyOwnerBtn = obsFolder.add(state, 'copyOwnerBackupLink').name('Copy owner backup link');
   const overlayCountCtrl = obsFolder.add(state, 'overlayCountText').name('Overlays').disable();
   obsFolder.hide();
 
@@ -460,10 +475,36 @@ export function createStudioGui(
       syncModelTypeVisibility(nextType);
       modelTypeCtrl.updateDisplay();
     },
-    showObsSection(url: string) {
-      state.overlayUrl = url;
+    setObsRoomState(opts: { requireKeys: boolean; hasRoom: boolean; overlayUrl: string }) {
+      state.overlayUrl = opts.overlayUrl;
       overlayUrlCtrl.updateDisplay();
+      if (!opts.requireKeys) {
+        createObsBtn.hide();
+        overlayUrlCtrl.show();
+        copyObsBtn.show();
+        resetObsBtn.hide();
+        copyOwnerBtn.hide();
+        overlayCountCtrl.show();
+      } else if (!opts.hasRoom) {
+        createObsBtn.show();
+        overlayUrlCtrl.hide();
+        copyObsBtn.hide();
+        resetObsBtn.hide();
+        copyOwnerBtn.hide();
+        overlayCountCtrl.hide();
+      } else {
+        createObsBtn.hide();
+        overlayUrlCtrl.show();
+        if (opts.overlayUrl.includes('#key=')) copyObsBtn.show();
+        else copyObsBtn.hide();
+        resetObsBtn.show();
+        copyOwnerBtn.show();
+        overlayCountCtrl.show();
+      }
       obsFolder.show();
+    },
+    showObsSection(url: string) {
+      this.setObsRoomState({ requireKeys: false, hasRoom: true, overlayUrl: url });
     },
     setOverlayCount(count: number) {
       state.overlayCountText = `${count} connected`;
